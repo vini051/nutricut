@@ -21,6 +21,41 @@ jobs:
           channel: 'stable'
       - name: Install dependencies
         run: flutter pub get
+      - name: Resolve Version & Release Tag from pubspec.yaml
+        id: version
+        run: |
+          set -euo pipefail
+          RAW_VERSION=$(grep -E '^version:' pubspec.yaml | head -n 1 | sed -E 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/')
+          if [ -z "$RAW_VERSION" ]; then
+            echo "::error::Não foi possível ler o campo version no pubspec.yaml."
+            exit 1
+          fi
+
+          RELEASE_VERSION="$RAW_VERSION"
+
+          # Na branch main, lê a versão do pubspec.yaml (ex: 1.0.0 -> v1.0.0).
+          # Se a tag já existir no repositório em futuros deploys, incrementa o patch
+          # automaticamente (v1.0.1, v1.0.2, ...) para evitar conflito de tag duplicada.
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            EXISTING_TAGS=$(git ls-remote --tags origin 'refs/tags/v*' | awk '{print $2}' | sed 's|refs/tags/||' | sed 's/\^{}//')
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$RELEASE_VERSION"
+            MAJOR="${MAJOR:-1}"
+            MINOR="${MINOR:-0}"
+            PATCH="${PATCH:-0}"
+
+            while echo "$EXISTING_TAGS" | grep -Fxq "v${MAJOR}.${MINOR}.${PATCH}"; do
+              PATCH=$((PATCH + 1))
+            done
+            RELEASE_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          TAG_NAME="v${RELEASE_VERSION}"
+          APK_FILENAME="NutriCut-${TAG_NAME}.apk"
+
+          echo "Resolved release version: ${RELEASE_VERSION} (tag: ${TAG_NAME}, buildNumber: ${GITHUB_RUN_NUMBER})"
+          echo "version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
       - name: Decode Android Keystore & Configure key.properties
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -46,7 +81,7 @@ jobs:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
         run: |
           flutter build apk --release --no-tree-shake-icons \
-            --build-name="1.0.${{ github.run_number }}" \
+            --build-name="${{ steps.version.outputs.version }}" \
             --build-number="${{ github.run_number }}"
       - name: Verify APK Release Signature & VersionCode
         run: |
@@ -69,7 +104,7 @@ jobs:
           fi
           echo "$CERT_INFO" | grep -iq "CN=NutriCut" || { echo "::error::Certificado inválido! Esperado CN=NutriCut."; exit 1; }
 
-          echo "=== Verifying APK VersionCode ==="
+          echo "=== Verifying APK VersionCode & VersionName ==="
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
           if [ -n "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
@@ -88,12 +123,28 @@ jobs:
           path: build/app/outputs/flutter-apk/app-release.apk
       - name: Prepare versioned APK for GitHub Release
         if: github.ref == 'refs/heads/main'
-        run: cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/NutriCut-v1.0.${{ github.run_number }}.apk"
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
+          ls -lh "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
       - name: Publish GitHub Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: NutriCut v1.0.${{ github.run_number }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: NutriCut ${{ steps.version.outputs.tag }}
           generate_release_notes: true
-          files: build/app/outputs/flutter-apk/NutriCut-v1.0.${{ github.run_number }}.apk
+          body: |
+            ## NutriCut ${{ steps.version.outputs.tag }} (Build #${{ github.run_number }})
+
+            Aplicativo mobile **Local-First** para rastreamento nutricional de alta eficiência voltado a dietas *cutting*, com entrada multimodal via **Google Gemini (Agentic RAG)** e sincronização descentralizada via **GitHub**.
+
+            ### Principais Recursos
+            - **🎙️ Registro por Voz IA:** Dite refeições e receitas proporcionais com transcrição literal (`verbatim_transcript`), consulta automática via Function Calling (`lookup_nutrition_data`) e revisão *Human-in-the-Loop* antes de salvar.
+            - **📷 Visão de Pratos e Scanner de Rótulos:** Fotografe pratos para estimativa de pesos ou tabelas nutricionais para OCR automático normalizado por 100g.
+            - **🔍 Leitor de Código de Barras:** Scanner integrado com lanterna e consulta instantânea à base local + **Open Food Facts**.
+            - **🥗 Base Nutricional Híbrida (3 Camadas):** Tabela **TACO** brasileira embarcada 100% offline em SQLite, busca no **Open Food Facts Brasil** e **Base Pessoal** customizada com badges visuais de procedência dos macros.
+            - **☁️ Sincronização Descentralizada via GitHub:** Repositório privado particionado estilo Obsidian (`/logs/YYYY-MM.json`, `/data/custom_foods.json`, `/data/settings.json`), merge LWW com *tombstones* e chaves (`GEMINI_API_KEY` / `GITHUB_PAT`) protegidas no **Android Keystore**.
+
+            ### Instalação / Atualização
+            Baixe **`${{ steps.version.outputs.apk_filename }}`** abaixo e instale diretamente no Android. Por usar assinatura de release consistente (`CN=NutriCut`) e `versionCode` crescente, atualizações futuras podem ser instaladas por cima sem perda de dados.
+          files: build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}
