@@ -58,10 +58,23 @@ class AppDatabase {
       dbPath,
       version: AppConstants.databaseVersion,
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
 
     await _ensureTacoSeeded(db);
     return db;
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      // Force TACO dataset re-sync so coffee/infusion bioavailable macros
+      // update cleanly on existing installations without altering user data.
+      await db.delete(
+        'app_meta',
+        where: 'key = ?',
+        whereArgs: ['taco_seed_version'],
+      );
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {

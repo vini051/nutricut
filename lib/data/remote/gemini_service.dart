@@ -6,23 +6,37 @@ import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/data/local/secure_storage_service.dart';
+import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
-/// Direct REST integration with Google Gemini (default `gemini-2.5-flash`)
+/// Direct REST integration with Google Gemini (default `gemini-3.5-flash-lite`)
 /// enforcing strict Structured Outputs (`responseMimeType: application/json` +
 /// `responseSchema`) for deterministic, hallucination-free nutrition parsing.
+/// Also records the last 10 sanitized API calls in [GeminiDebugLogStore].
 class GeminiService {
   final SecureStorageService _secureStorage;
   final http.Client _client;
   final Uuid _uuid;
+  final GeminiDebugLogStore _debugLogStore;
 
   GeminiService({
     required this._secureStorage,
     http.Client? client,
     Uuid? uuid,
+    GeminiDebugLogStore? debugLogStore,
   }) : _client = client ?? http.Client(),
-       _uuid = uuid ?? const Uuid();
+       _uuid = uuid ?? const Uuid(),
+       _debugLogStore = debugLogStore ?? GeminiDebugLogStore();
+
+  GeminiDebugLogStore get debugLogStore => _debugLogStore;
+
+  static const String coffeeAndInfusionGuidance = '''
+Regra crítica para café preto puro e infusões sem açúcar:
+- Café preto puro, café coado sem açúcar e espresso puro DEVEM usar valores biodisponíveis reais de dieta: 2 kcal, 0.1g proteína, 0.0g carboidrato e 0.0g gordura por 100ml.
+- Chás e infusões puros sem açúcar (chá verde, camomila, mate, preto, hibisco) DEVEM ter 0.0g de carboidrato, 0.0g de proteína e 0.0g de gordura (1 kcal por 100ml).
+- NUNCA use os valores da infusão laboratorial 10% da TACO (que contabilizam 1.5g-1.9g de polissacarídeos não digeríveis como carboidrato). Só adicione carboidratos/gorduras se o usuário mencionar açúcar, mel, leite, creme ou adoçante calórico.
+''';
 
   static const Map<String, dynamic> _mealExtractionSchema = {
     'type': 'OBJECT',
@@ -156,6 +170,7 @@ class GeminiService {
   }) async {
     final apiKey = await _requireApiKey(override: apiKeyOverride);
     final data = await _generateStructuredJson(
+      operation: 'test_connection',
       apiKey: apiKey,
       model: model,
       systemInstruction: 'Responda apenas com JSON válido indicando ok=true.',
@@ -190,6 +205,7 @@ class GeminiService {
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
     final data = await _generateStructuredJson(
+      operation: 'audio_meal',
       apiKey: apiKey,
       model: model,
       systemInstruction: '''
@@ -201,6 +217,7 @@ Regras obrigatórias:
 3. Calcule os macronutrientes EXATOS POR 100g (kcal, proteínas, carboidratos, gorduras e fibras) usando prioritariamente valores da Tabela TACO brasileira (e USDA quando ausente).
 4. Determine suggested_meal_type (breakfast, lunch, snack, dinner, supper) pelo contexto falado; se o usuário não mencionar o período, use "$suggestedDefault" (horário atual: $hhmm).
 5. Nunca invente alimentos não citados. Retorne sempre JSON estrito conforme o schema.
+$coffeeAndInfusionGuidance
 ''',
       parts: [
         {
@@ -235,6 +252,7 @@ Regras obrigatórias:
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
     final data = await _generateStructuredJson(
+      operation: 'dish_photo',
       apiKey: apiKey,
       model: model,
       systemInstruction: '''
@@ -246,6 +264,7 @@ Regras obrigatórias:
 3. Forneça os macronutrientes por 100g conforme a Tabela TACO/USDA.
 4. Sugira suggested_meal_type adequado (padrão para $hhmm: "$suggestedDefault").
 5. Seja realista e conservador (sem subestimar gorduras de preparo evidentes). Retorne JSON estrito.
+$coffeeAndInfusionGuidance
 ''',
       parts: [
         {
@@ -275,6 +294,7 @@ Regras obrigatórias:
     final apiKey = await _requireApiKey();
 
     final data = await _generateStructuredJson(
+      operation: 'label_ocr',
       apiKey: apiKey,
       model: model,
       systemInstruction: '''
@@ -329,6 +349,7 @@ Regras obrigatórias:
     final suggestedDefault = AppDateUtils.suggestMealTypeForTime(refTime).key;
 
     final data = await _generateStructuredJson(
+      operation: 'text_fallback',
       apiKey: apiKey,
       model: model,
       systemInstruction: '''
@@ -336,6 +357,7 @@ Você é um nutricionista brasileiro especialista na Tabela TACO (UNICAMP) e USD
 O usuário digitou livremente um alimento ou refeição que não estava na busca local.
 Converta medidas caseiras para gramas, quebre pratos compostos em itens claros quando apropriado e calcule os macros por 100g com alta precisão.
 Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o período.
+$coffeeAndInfusionGuidance
 ''',
       parts: [
         {'text': 'Alimento ou refeição informada pelo usuário: $description'},
@@ -347,6 +369,7 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
   }
 
   Future<Map<String, dynamic>> _generateStructuredJson({
+    required String operation,
     required String apiKey,
     required String model,
     required String systemInstruction,
@@ -361,7 +384,7 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
       '${AppConstants.geminiApiBaseUrl}/$cleanModel:generateContent',
     );
 
-    final body = {
+    final body = <String, dynamic>{
       'system_instruction': {
         'parts': [
           {'text': systemInstruction},
@@ -380,6 +403,9 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
       },
     };
 
+    final sanitizedPayload = GeminiDebugLogStore.formatSanitizedPayload(body);
+    final stopwatch = Stopwatch()..start();
+
     http.Response response;
     try {
       response = await _client
@@ -393,6 +419,15 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
           )
           .timeout(timeout);
     } catch (e) {
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        errorMessage: 'Erro de rede: $e',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       throw AppException(
         'Não foi possível conectar à API do Google Gemini.',
         details: e.toString(),
@@ -401,6 +436,17 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
     }
 
     if (response.statusCode == 401 || response.statusCode == 403) {
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        errorMessage: 'HTTP ${response.statusCode}: API key inválida ou sem permissão',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       throw const AppException(
         'Chave da API Gemini inválida ou sem permissão.',
         details: 'Verifique sua GEMINI_API_KEY nas Configurações.',
@@ -408,6 +454,17 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
       );
     }
     if (response.statusCode == 429) {
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        errorMessage: 'HTTP 429: Rate limit atingido',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       throw const AppException(
         'Limite de requisições do Gemini atingido.',
         details: 'Aguarde alguns segundos e tente novamente.',
@@ -415,12 +472,23 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      stopwatch.stop();
       String? apiErr;
       try {
         final errJson = jsonDecode(response.body) as Map<String, dynamic>;
         apiErr = (errJson['error'] as Map<String, dynamic>?)?['message']
             as String?;
       } catch (_) {}
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        errorMessage: apiErr ?? 'HTTP ${response.statusCode}',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       throw AppException(
         'Erro na API Gemini (HTTP ${response.statusCode}).',
         details: apiErr ?? response.body,
@@ -456,16 +524,79 @@ Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o per
           .replaceAll(RegExp(r'^```json\s*'), '')
           .replaceAll(RegExp(r'^```\s*'), '')
           .replaceAll(RegExp(r'\s*```$'), '');
-      return jsonDecode(cleaned) as Map<String, dynamic>;
-    } on AppException {
+      final parsed = jsonDecode(cleaned) as Map<String, dynamic>;
+
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        parsedOutputJson: const JsonEncoder.withIndent('  ').convert(parsed),
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
+      return parsed;
+    } on AppException catch (e) {
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        errorMessage: e.message,
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       rethrow;
     } catch (e) {
+      stopwatch.stop();
+      _recordDebugLog(
+        operation: operation,
+        model: cleanModel,
+        endpoint: uri.toString(),
+        requestPayloadJson: sanitizedPayload,
+        statusCode: response.statusCode,
+        rawResponseBody: response.body,
+        errorMessage: 'Falha ao decodificar JSON: $e',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
       throw AppException(
         'Falha ao interpretar o JSON estruturado do Gemini.',
         details: e.toString(),
         type: AppErrorType.aiParsing,
       );
     }
+  }
+
+  void _recordDebugLog({
+    required String operation,
+    required String model,
+    required String endpoint,
+    required String requestPayloadJson,
+    int? statusCode,
+    String? rawResponseBody,
+    String? parsedOutputJson,
+    String? errorMessage,
+    required int durationMs,
+  }) {
+    _debugLogStore.add(
+      GeminiDebugLogEntry(
+        id: _uuid.v4(),
+        timestamp: DateTime.now(),
+        operation: operation,
+        model: model,
+        endpoint: endpoint,
+        requestPayloadJson: requestPayloadJson,
+        statusCode: statusCode,
+        rawResponseBody: rawResponseBody,
+        parsedOutputJson: parsedOutputJson,
+        errorMessage: errorMessage,
+        durationMs: durationMs,
+      ),
+    );
   }
 
   AiMealParseResult _mapMealParseResult(

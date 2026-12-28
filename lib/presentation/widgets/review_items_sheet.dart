@@ -8,11 +8,13 @@ class ReviewConfirmResult {
   final List<DraftMealItem> items;
   final MealType mealType;
   final bool saveCustomFoods;
+  final bool deleteRequested;
 
   const ReviewConfirmResult({
     required this.items,
     required this.mealType,
     required this.saveCustomFoods,
+    this.deleteRequested = false,
   });
 }
 
@@ -27,6 +29,7 @@ class ReviewItemsSheet extends StatefulWidget {
   final String? transcriptOrSummary;
   final String? confidenceNote;
   final String confirmLabel;
+  final bool isEditingExisting;
 
   const ReviewItemsSheet({
     super.key,
@@ -36,6 +39,7 @@ class ReviewItemsSheet extends StatefulWidget {
     this.transcriptOrSummary,
     this.confidenceNote,
     this.confirmLabel = 'Confirmar e Registrar',
+    this.isEditingExisting = false,
   });
 
   static Future<ReviewConfirmResult?> show(
@@ -46,6 +50,7 @@ class ReviewItemsSheet extends StatefulWidget {
     String? transcriptOrSummary,
     String? confidenceNote,
     String confirmLabel = 'Confirmar e Registrar',
+    bool isEditingExisting = false,
   }) {
     return showModalBottomSheet<ReviewConfirmResult>(
       context: context,
@@ -58,6 +63,7 @@ class ReviewItemsSheet extends StatefulWidget {
         transcriptOrSummary: transcriptOrSummary,
         confidenceNote: confidenceNote,
         confirmLabel: confirmLabel,
+        isEditingExisting: isEditingExisting,
       ),
     );
   }
@@ -81,28 +87,52 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
     );
   }
 
+  double get _minAllowedGrams =>
+      (widget.isEditingExisting || _items.length > 1) ? 0.0 : 1.0;
+
   double get _totalKcal => _items.fold(0, (s, i) => s + i.kcal);
   double get _totalProtein => _items.fold(0, (s, i) => s + i.protein);
   double get _totalCarbs => _items.fold(0, (s, i) => s + i.carbs);
   double get _totalFat => _items.fold(0, (s, i) => s + i.fat);
 
+  bool get _isZeroDeleteState =>
+      widget.isEditingExisting &&
+      _items.isNotEmpty &&
+      _items.every((i) => i.grams <= 0);
+
   void _adjustGrams(int index, double delta) {
     AppHaptics.selection();
     setState(() {
       final item = _items[index];
-      final next = (item.grams + delta).clamp(1.0, 5000.0);
+      final next = (item.grams + delta).clamp(_minAllowedGrams, 5000.0);
       _items[index] = item.copyWith(grams: next);
     });
   }
 
   void _setGramsDirect(int index, double grams) {
     setState(() {
-      _items[index] = _items[index].copyWith(grams: grams.clamp(1.0, 5000.0));
+      final clamped = grams.clamp(_minAllowedGrams, 5000.0);
+      _items[index] = _items[index].copyWith(grams: clamped);
     });
   }
 
-  void _removeItem(int index) {
-    AppHaptics.light();
+  Future<void> _removeItem(int index) async {
+    if (widget.isEditingExisting) {
+      await AppHaptics.medium();
+      if (mounted) {
+        Navigator.of(context).pop(
+          ReviewConfirmResult(
+            items: const [],
+            mealType: _selectedMealType,
+            saveCustomFoods: false,
+            deleteRequested: true,
+          ),
+        );
+      }
+      return;
+    }
+
+    await AppHaptics.light();
     setState(() {
       _items.removeAt(index);
     });
@@ -110,8 +140,16 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final hasSaveableItems = _items.any((i) => i.canSaveAsCustomFood && i.foodId == null);
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final hasSaveableItems =
+        !widget.isEditingExisting &&
+        _items.any((i) => i.canSaveAsCustomFood && i.foodId == null);
+    final activeItems = _items.where((i) => i.grams > 0).toList();
+    final canConfirm = widget.isEditingExisting
+        ? _items.isNotEmpty
+        : activeItems.isNotEmpty;
 
     return DraggableScrollableSheet(
       expand: false,
@@ -145,7 +183,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                           Row(
                             children: [
                               Text(
-                                'Revisar e Confirmar',
+                                widget.isEditingExisting
+                                    ? 'Editar Registro'
+                                    : 'Revisar e Confirmar',
                                 style: TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w800,
@@ -178,7 +218,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            'Ajuste as gramaturas antes de salvar no seu diário.',
+                            widget.isEditingExisting
+                                ? 'Ajuste a gramatura, zere para remover ou toque na lixeira.'
+                                : 'Ajuste as gramaturas antes de salvar no seu diário.',
                             style: TextStyle(
                               fontSize: 12.5,
                               color: scheme.onSurfaceVariant,
@@ -308,7 +350,11 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                           child: _EditableDraftItemCard(
                             key: ValueKey(item.tempId),
                             item: item,
-                            canRemove: _items.length > 1,
+                            canRemove:
+                                widget.isEditingExisting || _items.length > 1,
+                            allowZero:
+                                widget.isEditingExisting || _items.length > 1,
+                            highlightDeleteIcon: widget.isEditingExisting,
                             onDelta: (delta) => _adjustGrams(idx, delta),
                             onDirectGrams: (g) => _setGramsDirect(idx, g),
                             onRemove: () => _removeItem(idx),
@@ -317,19 +363,14 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                       }),
 
                     if (hasSaveableItems) ...[
-                      const SizedBox(height: 4),
-                      SwitchListTile.adaptive(
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      const SizedBox(height: 6),
+                      _HighContrastSaveSwitch(
                         value: _saveCustomFoods,
-                        onChanged: (v) => setState(() => _saveCustomFoods = v),
-                        title: const Text(
-                          'Salvar novos itens na base local',
-                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: const Text(
-                          'Disponível offline na busca e sincronizado no GitHub',
-                          style: TextStyle(fontSize: 11.5),
-                        ),
+                        isDark: isDark,
+                        onChanged: (v) {
+                          AppHaptics.selection();
+                          setState(() => _saveCustomFoods = v);
+                        },
                       ),
                     ],
                   ],
@@ -377,22 +418,46 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
-                        onPressed: _items.isEmpty
+                        style: _isZeroDeleteState
+                            ? FilledButton.styleFrom(
+                                backgroundColor: AppTheme.coral,
+                                foregroundColor: Colors.white,
+                              )
+                            : null,
+                        onPressed: !canConfirm
                             ? null
                             : () async {
                                 await AppHaptics.confirm();
-                                if (context.mounted) {
+                                if (!context.mounted) return;
+                                if (_isZeroDeleteState) {
                                   Navigator.of(context).pop(
                                     ReviewConfirmResult(
-                                      items: _items,
+                                      items: const [],
                                       mealType: _selectedMealType,
-                                      saveCustomFoods: _saveCustomFoods,
+                                      saveCustomFoods: false,
+                                      deleteRequested: true,
                                     ),
                                   );
+                                  return;
                                 }
+                                Navigator.of(context).pop(
+                                  ReviewConfirmResult(
+                                    items: activeItems,
+                                    mealType: _selectedMealType,
+                                    saveCustomFoods: _saveCustomFoods,
+                                  ),
+                                );
                               },
-                        icon: const Icon(Icons.check_rounded),
-                        label: Text(widget.confirmLabel),
+                        icon: Icon(
+                          _isZeroDeleteState
+                              ? Icons.delete_outline_rounded
+                              : Icons.check_rounded,
+                        ),
+                        label: Text(
+                          _isZeroDeleteState
+                              ? 'Excluir registro (0g)'
+                              : widget.confirmLabel,
+                        ),
                       ),
                     ),
                   ],
@@ -406,9 +471,92 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   }
 }
 
+/// High-contrast styled switch ensuring crisp visibility in Dark Mode when off
+/// (`#9CA3AF` thumb on `#2A2F3A` track with `#4B5563` outline) while keeping
+/// the emerald accent when enabled.
+class _HighContrastSaveSwitch extends StatelessWidget {
+  final bool value;
+  final bool isDark;
+  final ValueChanged<bool> onChanged;
+
+  const _HighContrastSaveSwitch({
+    required this.value,
+    required this.isDark,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final inactiveThumb = isDark
+        ? const Color(0xFF9CA3AF)
+        : const Color(0xFF64748B);
+    final inactiveTrack = isDark
+        ? const Color(0xFF2A2F3A)
+        : const Color(0xFFE2E8F0);
+    final inactiveOutline = isDark
+        ? const Color(0xFF4B5563)
+        : const Color(0xFF94A3B8);
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () => onChanged(!value),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Salvar novos itens na base local',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Disponível offline na busca e sincronizado no GitHub',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Switch(
+              key: const Key('review_save_custom_foods_switch'),
+              value: value,
+              onChanged: onChanged,
+              activeThumbColor: Colors.white,
+              activeTrackColor: AppTheme.emerald,
+              inactiveThumbColor: inactiveThumb,
+              inactiveTrackColor: inactiveTrack,
+              trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+                if (states.contains(WidgetState.selected)) {
+                  return Colors.transparent;
+                }
+                return inactiveOutline;
+              }),
+              trackOutlineWidth: WidgetStateProperty.all(1.5),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _EditableDraftItemCard extends StatefulWidget {
   final DraftMealItem item;
   final bool canRemove;
+  final bool allowZero;
+  final bool highlightDeleteIcon;
   final ValueChanged<double> onDelta;
   final ValueChanged<double> onDirectGrams;
   final VoidCallback onRemove;
@@ -417,6 +565,8 @@ class _EditableDraftItemCard extends StatefulWidget {
     super.key,
     required this.item,
     required this.canRemove,
+    required this.allowZero,
+    required this.highlightDeleteIcon,
     required this.onDelta,
     required this.onDirectGrams,
     required this.onRemove,
@@ -429,20 +579,47 @@ class _EditableDraftItemCard extends StatefulWidget {
 class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
   late final TextEditingController _gramsCtrl;
   final FocusNode _focusNode = FocusNode();
+  bool _isUserTyping = false;
+
+  String _formatGrams(double grams) {
+    final rounded = grams.roundToDouble();
+    if ((grams - rounded).abs() < 0.05) {
+      return grams.round().toString();
+    }
+    return grams.toStringAsFixed(1);
+  }
 
   @override
   void initState() {
     super.initState();
-    _gramsCtrl = TextEditingController(text: widget.item.grams.round().toString());
+    _gramsCtrl = TextEditingController(text: _formatGrams(widget.item.grams));
   }
 
   @override
   void didUpdateWidget(covariant _EditableDraftItemCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_focusNode.hasFocus &&
-        oldWidget.item.grams.round() != widget.item.grams.round()) {
-      _gramsCtrl.text = widget.item.grams.round().toString();
+    // Sync controller whenever grams changes from outside (e.g., quick buttons)
+    // even while the TextField has focus; only skip during live keystrokes.
+    if (!_isUserTyping &&
+        (oldWidget.item.grams - widget.item.grams).abs() >= 0.01) {
+      _setControllerTextSynced(_formatGrams(widget.item.grams));
     }
+  }
+
+  void _setControllerTextSynced(String text) {
+    if (_gramsCtrl.text == text) return;
+    _gramsCtrl.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
+  void _handleQuickDelta(double delta) {
+    final minAllowed = widget.allowZero ? 0.0 : 1.0;
+    final next = (widget.item.grams + delta).clamp(minAllowed, 5000.0);
+    _isUserTyping = false;
+    _setControllerTextSynced(_formatGrams(next));
+    widget.onDelta(delta);
   }
 
   @override
@@ -456,13 +633,18 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final item = widget.item;
+    final isZero = item.grams <= 0;
 
     return Container(
       padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerHigh.withValues(alpha: 0.65),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: scheme.outline),
+        border: Border.all(
+          color: isZero
+              ? AppTheme.coral.withValues(alpha: 0.6)
+              : scheme.outline,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -498,12 +680,15 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
               ),
               if (widget.canRemove)
                 IconButton(
+                  key: Key('review_delete_item_${item.tempId}'),
                   visualDensity: VisualDensity.compact,
-                  tooltip: 'Remover item',
+                  tooltip: 'Excluir item',
                   icon: Icon(
                     Icons.delete_outline_rounded,
-                    size: 19,
-                    color: scheme.onSurfaceVariant,
+                    size: 20,
+                    color: widget.highlightDeleteIcon
+                        ? AppTheme.coral.withValues(alpha: 0.9)
+                        : scheme.onSurfaceVariant,
                   ),
                   onPressed: widget.onRemove,
                 ),
@@ -513,12 +698,14 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
 
           // Live recalculated macro line
           Text(
-            '${item.kcal.round()} kcal  |  ${item.protein.toStringAsFixed(1)}g Prot  •  ${item.carbs.toStringAsFixed(1)}g Carb  •  ${item.fat.toStringAsFixed(1)}g Gord',
+            isZero
+                ? '0g — será removido ao confirmar'
+                : '${item.kcal.round()} kcal  |  ${item.protein.toStringAsFixed(1)}g Prot  •  ${item.carbs.toStringAsFixed(1)}g Carb  •  ${item.fat.toStringAsFixed(1)}g Gord',
             style: AppTheme.tabular(
-              const TextStyle(
+              TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w700,
-                color: AppTheme.emerald,
+                color: isZero ? AppTheme.coral : AppTheme.emerald,
               ),
             ),
           ),
@@ -529,12 +716,13 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
             children: [
               _QuickAdjustButton(
                 label: '-10g',
-                onTap: () => widget.onDelta(-10),
+                onTap: () => _handleQuickDelta(-10),
               ),
               const SizedBox(width: 6),
               SizedBox(
                 width: 82,
                 child: TextField(
+                  key: Key('review_grams_field_${item.tempId}'),
                   controller: _gramsCtrl,
                   focusNode: _focusNode,
                   keyboardType: const TextInputType.numberWithOptions(
@@ -553,22 +741,39 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
                     ),
                   ),
                   onChanged: (raw) {
-                    final parsed = double.tryParse(raw.replaceAll(',', '.'));
-                    if (parsed != null && parsed > 0) {
-                      widget.onDirectGrams(parsed);
+                    _isUserTyping = true;
+                    final trimmed = raw.trim();
+                    if (trimmed.isEmpty) {
+                      if (widget.allowZero) {
+                        widget.onDirectGrams(0);
+                      }
+                    } else {
+                      final parsed = double.tryParse(
+                        trimmed.replaceAll(',', '.'),
+                      );
+                      if (parsed != null) {
+                        if (parsed > 0 || (widget.allowZero && parsed == 0)) {
+                          widget.onDirectGrams(parsed);
+                        }
+                      }
                     }
+                    // Reset typing guard after current frame so subsequent
+                    // external updates always resync cleanly.
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _isUserTyping = false;
+                    });
                   },
                 ),
               ),
               const SizedBox(width: 6),
               _QuickAdjustButton(
                 label: '+10g',
-                onTap: () => widget.onDelta(10),
+                onTap: () => _handleQuickDelta(10),
               ),
               const SizedBox(width: 6),
               _QuickAdjustButton(
                 label: '+50g',
-                onTap: () => widget.onDelta(50),
+                onTap: () => _handleQuickDelta(50),
                 highlighted: true,
               ),
             ],

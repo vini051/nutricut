@@ -40,7 +40,7 @@ lib/
 
 1. **Google Gemini (Opcional para entrada por Voz, Foto e OCR):**
    - Crie uma chave no Google AI Studio e cole em **Configurações → Inteligência Artificial (Google Gemini)**.
-   - Modelo padrão: `gemini-2.5-flash` (editável).
+   - Modelo padrão: `gemini-3.5-flash-lite` (editável).
    - Clique em **Testar Conexão** para validar.
 2. **Sincronização Descentralizada via GitHub (Estilo Obsidian):**
    - Crie um repositório **privado** no GitHub (ex: `nutricut-data`) inicializado com a branch `main`.

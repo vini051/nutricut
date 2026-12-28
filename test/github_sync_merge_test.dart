@@ -70,5 +70,40 @@ void main() {
       final localUpsertIds = result.toUpdateLocally.map((e) => e.id).toSet();
       expect(localUpsertIds, {'remote-only', 'conflict-remote-newer'});
     });
+
+    test('local deletion tombstone beats older remote item and never resurrects on next pull', () {
+      final createdAt = DateTime.utc(2026, 12, 28, 12, 0);
+      final deletedAt = DateTime.utc(2026, 12, 28, 12, 15);
+
+      // Local device deleted the entry (soft-delete tombstone with newer updatedAt)
+      final local = [
+        makeLog(
+          id: 'deleted-item',
+          grams: 150,
+          updatedAt: deletedAt,
+          deletedAt: deletedAt,
+        ),
+      ];
+
+      // Remote GitHub still holds the older non-deleted version
+      final staleRemote = [
+        makeLog(
+          id: 'deleted-item',
+          grams: 150,
+          updatedAt: createdAt,
+        ),
+      ];
+
+      final firstSync = GitHubSyncService.mergeLogs(local, staleRemote);
+      expect(firstSync.remoteNeedsUpdate, isTrue);
+      expect(firstSync.toUpdateLocally, isEmpty);
+      expect(firstSync.merged.single.isDeleted, isTrue);
+      expect(firstSync.merged.single.deletedAt, deletedAt);
+
+      // Next pull after push: remote now has the tombstone too -> stays deleted
+      final secondSync = GitHubSyncService.mergeLogs(local, firstSync.merged);
+      expect(secondSync.remoteNeedsUpdate, isFalse);
+      expect(secondSync.merged.single.isDeleted, isTrue);
+    });
   });
 }

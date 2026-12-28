@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "source": "TACO 4a Edição (UNICAMP) & Referências Brasileiras",
   "foods": [
     {
@@ -2123,7 +2123,7 @@
     },
     {
       "id": "taco_164",
-      "name": "Café coado / expresso sem açúcar",
+      "name": "Café preto puro / coado / infusão sem açúcar",
       "category": "Bebidas",
       "kcal": 2.0,
       "protein": 0.1,
@@ -2132,7 +2132,7 @@
       "fiber": 0.0,
       "default_serving_g": 100,
       "default_serving_label": "1 xícara (100ml)",
-      "aliases": "cafe preto expresso"
+      "aliases": "cafe preto puro coado expresso espresso infusao sem acucar"
     },
     {
       "id": "taco_165",
@@ -2146,6 +2146,19 @@
       "default_serving_g": 200,
       "default_serving_label": "1 copo (200ml)",
       "aliases": "suco laranja"
+    },
+    {
+      "id": "taco_166",
+      "name": "Chá puro / infusão sem açúcar (verde, mate, preto, camomila)",
+      "category": "Bebidas",
+      "kcal": 1.0,
+      "protein": 0.0,
+      "carbs": 0.0,
+      "fat": 0.0,
+      "fiber": 0.0,
+      "default_serving_g": 200,
+      "default_serving_label": "1 xícara (200ml)",
+      "aliases": "cha verde mate preto camomila hibisco infusao sem acucar"
     }
   ]
 }

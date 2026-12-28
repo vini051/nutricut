@@ -4,14 +4,14 @@ import 'package:intl/intl.dart';
 import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
-import 'package:nutricut/domain/entities/user_settings.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/widgets/ai_debug_logs_sheet.dart';
 
 /// Complete Settings & Initial Setup screen:
 /// 1. Theme selector (Dark default / Light / System)
 /// 2. Nutritional Goals (kcal default 2180, P 30% / C 45% / G 25% with live gram math)
-/// 3. Gemini AI Credentials (FlutterSecureStorage + editable model + "Testar Conexão")
-/// 4. Decentralized GitHub Sync (Owner, Repo, Branch, PAT in FlutterSecureStorage + "Testar e Sincronizar Agora")
+/// 3. Gemini AI Credentials (FlutterSecureStorage + editable 3.5 model chips + "Testar Conexão" + local debug log inspector)
+/// 4. Decentralized GitHub Sync (Owner, Repo, Branch in SQLite + PAT in FlutterSecureStorage + "Testar e Sincronizar Agora")
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
 
@@ -53,7 +53,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _loadInitial() async {
-    final settings = await ref.read(settingsProvider.future);
+    // Always read directly from authoritative SQLite persistence so owner, repo,
+    // branch, and geminiModel are guaranteed to restore accurately on reopen.
+    final settings = await ref.read(settingsRepositoryProvider).loadSettings();
     final storage = ref.read(secureStorageProvider);
     final geminiKey = await storage.getGeminiApiKey();
     final githubPat = await storage.getGithubPat();
@@ -65,11 +67,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       _carbsPct = settings.carbsPct;
       _fatPct = settings.fatPct;
       _themeMode = settings.themeMode;
-      _geminiModelCtrl.text = settings.geminiModel;
+      _geminiModelCtrl.text = settings.geminiModel.trim().isEmpty
+          ? AppConstants.defaultGeminiModel
+          : settings.geminiModel;
       _geminiKeyCtrl.text = geminiKey ?? '';
       _ghOwnerCtrl.text = settings.githubOwner;
       _ghRepoCtrl.text = settings.githubRepo;
-      _ghBranchCtrl.text = settings.githubBranch;
+      _ghBranchCtrl.text = settings.githubBranch.trim().isEmpty
+          ? AppConstants.defaultGithubBranch
+          : settings.githubBranch;
       _ghPatCtrl.text = githubPat ?? '';
       _loaded = true;
     });
@@ -97,6 +103,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   double get _carbsGrams => (_parsedKcal * (_carbsPct / 100.0)) / 4.0;
   double get _fatGrams => (_parsedKcal * (_fatPct / 100.0)) / 9.0;
 
+  String get _effectiveGeminiModel => _geminiModelCtrl.text.trim().isEmpty
+      ? AppConstants.defaultGeminiModel
+      : _geminiModelCtrl.text.trim();
+
+  String get _effectiveBranch => _ghBranchCtrl.text.trim().isEmpty
+      ? AppConstants.defaultGithubBranch
+      : _ghBranchCtrl.text.trim();
+
   void _updateMacroPct({int? protein, int? carbs, int? fat}) {
     setState(() {
       if (protein != null) {
@@ -120,7 +134,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     });
   }
 
-  Future<bool> _persistAll({bool showFeedback = true}) async {
+  Future<bool> _persistAll({
+    bool showFeedback = true,
+    bool triggerBackgroundSync = true,
+  }) async {
     if (_macroSum != 100) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -133,37 +150,46 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     setState(() => _saving = true);
     try {
-      final storage = ref.read(secureStorageProvider);
-      await storage.saveGeminiApiKey(_geminiKeyCtrl.text);
-      await storage.saveGithubPat(_ghPatCtrl.text);
-      await ref.read(credentialsPresenceProvider.notifier).refresh();
-
-      final current = ref.read(settingsProvider).value ?? UserSettings.defaults();
+      // 1. Always persist non-secret fields (owner, repo, branch, geminiModel,
+      // goals, theme) into local SQLite FIRST so they are never lost even if
+      // secure storage or network fails afterwards.
+      final current =
+          ref.read(settingsProvider).value ??
+          await ref.read(settingsRepositoryProvider).loadSettings();
       final updated = current.copyWith(
         dailyKcalGoal: _parsedKcal,
         proteinPct: _proteinPct,
         carbsPct: _carbsPct,
         fatPct: _fatPct,
         themeMode: _themeMode,
-        geminiModel: _geminiModelCtrl.text.trim().isEmpty
-            ? AppConstants.defaultGeminiModel
-            : _geminiModelCtrl.text.trim(),
+        geminiModel: _effectiveGeminiModel,
         githubOwner: _ghOwnerCtrl.text.trim(),
         githubRepo: _ghRepoCtrl.text.trim(),
-        githubBranch: _ghBranchCtrl.text.trim().isEmpty
-            ? AppConstants.defaultGithubBranch
-            : _ghBranchCtrl.text.trim(),
+        githubBranch: _effectiveBranch,
         onboardingDismissed: true,
       );
 
-      await ref.read(settingsProvider.notifier).updateSettings(updated);
+      await ref
+          .read(settingsProvider.notifier)
+          .updateSettings(updated, triggerSync: false);
+
+      // 2. Persist sensitive credentials into hardware-backed FlutterSecureStorage.
+      final storage = ref.read(secureStorageProvider);
+      await storage.saveGeminiApiKey(_geminiKeyCtrl.text);
+      await storage.saveGithubPat(_ghPatCtrl.text);
+      await ref.read(credentialsPresenceProvider.notifier).refresh();
+
+      // 3. Trigger async GitHub push only when requested (avoid racing with
+      // explicit "Testar e Sincronizar Agora").
+      if (triggerBackgroundSync) {
+        await ref.read(syncControllerProvider.notifier).triggerBackgroundPush();
+      }
+
       await AppHaptics.confirm();
 
       if (mounted && showFeedback) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Configurações salvas com criptografia segura!'),
-          ),
+          const SnackBar(content: Text('Configurações salvas')),
         );
       }
       return true;
@@ -185,13 +211,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
     setState(() => _testingGemini = true);
     try {
-      await ref.read(secureStorageProvider).saveGeminiApiKey(key);
-      await ref.read(credentialsPresenceProvider.notifier).refresh();
+      // Persist current model & credentials before testing so user selections survive
+      await _persistAll(showFeedback: false, triggerBackgroundSync: false);
       final msg = await ref.read(geminiServiceProvider).testConnection(
             apiKeyOverride: key,
-            model: _geminiModelCtrl.text.trim().isEmpty
-                ? AppConstants.defaultGeminiModel
-                : _geminiModelCtrl.text.trim(),
+            model: _effectiveGeminiModel,
           );
       await AppHaptics.confirm();
       if (mounted) {
@@ -211,7 +235,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _testAndSyncGithub() async {
-    final saved = await _persistAll(showFeedback: false);
+    // Persist owner, repo, branch, geminiModel & PAT locally BEFORE syncing,
+    // without launching a competing background push.
+    final saved = await _persistAll(
+      showFeedback: false,
+      triggerBackgroundSync: false,
+    );
     if (!saved || !mounted) return;
 
     setState(() => _testingGithub = true);
@@ -220,9 +249,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           await ref.read(syncControllerProvider.notifier).testAndSyncNow(
                 owner: _ghOwnerCtrl.text.trim(),
                 repo: _ghRepoCtrl.text.trim(),
-                branch: _ghBranchCtrl.text.trim().isEmpty
-                    ? AppConstants.defaultGithubBranch
-                    : _ghBranchCtrl.text.trim(),
+                branch: _effectiveBranch,
                 patOverride: _ghPatCtrl.text.trim(),
               );
       await AppHaptics.confirm();
@@ -249,6 +276,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final syncState = ref.watch(syncControllerProvider);
+    final debugLogStore = ref.watch(geminiDebugLogStoreProvider);
 
     if (!_loaded) {
       return Scaffold(
@@ -453,6 +481,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    key: const Key('settings_gemini_key_field'),
                     controller: _geminiKeyCtrl,
                     obscureText: _obscureGeminiKey,
                     autocorrect: false,
@@ -474,8 +503,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    key: const Key('settings_gemini_model_field'),
                     controller: _geminiModelCtrl,
                     autocorrect: false,
+                    onChanged: (_) => setState(() {}),
                     decoration: const InputDecoration(
                       labelText: 'Modelo Gemini (editável)',
                       hintText: AppConstants.defaultGeminiModel,
@@ -484,10 +515,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 6,
                     children: AppConstants.suggestedGeminiModels.map((m) {
-                      return ActionChip(
+                      final selected = _geminiModelCtrl.text.trim() == m;
+                      return ChoiceChip(
+                        selected: selected,
                         label: Text(m, style: const TextStyle(fontSize: 12)),
-                        onPressed: () => setState(() => _geminiModelCtrl.text = m),
+                        onSelected: (_) {
+                          AppHaptics.selection();
+                          setState(() => _geminiModelCtrl.text = m);
+                        },
                       );
                     }).toList(),
                   ),
@@ -507,6 +544,33 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         _testingGemini ? 'Testando conexão...' : 'Testar Conexão',
                       ),
                     ),
+                  ),
+                  const SizedBox(height: 6),
+                  ListenableBuilder(
+                    listenable: debugLogStore,
+                    builder: (context, _) {
+                      final count = debugLogStore.length;
+                      return Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            foregroundColor: scheme.onSurfaceVariant,
+                          ),
+                          onPressed: () => AiDebugLogsSheet.show(
+                            context,
+                            store: debugLogStore,
+                          ),
+                          icon: const Icon(Icons.terminal_rounded, size: 15),
+                          label: Text(
+                            count > 0
+                                ? 'Ver últimos logs da IA ($count)'
+                                : 'Ver últimos logs da IA',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),
@@ -538,6 +602,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       Expanded(
                         child: TextField(
+                          key: const Key('settings_gh_owner_field'),
                           controller: _ghOwnerCtrl,
                           autocorrect: false,
                           decoration: const InputDecoration(
@@ -549,6 +614,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: TextField(
+                          key: const Key('settings_gh_repo_field'),
                           controller: _ghRepoCtrl,
                           autocorrect: false,
                           decoration: const InputDecoration(
@@ -561,6 +627,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    key: const Key('settings_gh_branch_field'),
                     controller: _ghBranchCtrl,
                     autocorrect: false,
                     decoration: const InputDecoration(
@@ -570,6 +637,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    key: const Key('settings_gh_pat_field'),
                     controller: _ghPatCtrl,
                     obscureText: _obscureGithubPat,
                     autocorrect: false,

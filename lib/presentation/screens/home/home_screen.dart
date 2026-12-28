@@ -477,16 +477,109 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       mealType: entry.mealType,
       headerBadgeText: 'Editar Porção',
       confirmLabel: 'Salvar Alteração',
+      isEditingExisting: true,
     );
 
-    if (updated != null && updated.items.isNotEmpty && mounted) {
-      final edited = updated.items.first;
-      await ref.read(dailyLogsProvider.notifier).updateEntry(
-            entry.copyWith(
-              grams: edited.grams,
-              mealType: updated.mealType,
+    if (updated == null || !mounted) return;
+
+    // Logical 0g rule or discreet trash icon -> delete entry cleanly (tombstone + sync)
+    if (updated.deleteRequested ||
+        updated.items.isEmpty ||
+        updated.items.first.grams <= 0) {
+      await _deleteEntry(entry);
+      return;
+    }
+
+    final edited = updated.items.first;
+    await ref.read(dailyLogsProvider.notifier).updateEntry(
+          entry.copyWith(
+            grams: edited.grams,
+            mealType: updated.mealType,
+          ),
+        );
+  }
+
+  Future<void> _showEntryContextMenu(MealLogEntry entry) async {
+    await AppHaptics.medium();
+    if (!mounted) return;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: scheme.outline,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  entry.foodName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: scheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${entry.grams.round()}g • ${entry.kcal.round()} kcal • ${entry.protein.toStringAsFixed(1)}g prot (${entry.mealType.label})',
+                  style: AppTheme.tabular(
+                    TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Divider(),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                  leading: Icon(Icons.edit_outlined, color: scheme.onSurface),
+                  title: const Text(
+                    'Editar porção',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  onTap: () => Navigator.of(ctx).pop('edit'),
+                ),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                  leading: const Icon(
+                    Icons.delete_outline_rounded,
+                    color: AppTheme.coral,
+                  ),
+                  title: const Text(
+                    'Excluir registro',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.coral,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(ctx).pop('delete'),
+                ),
+              ],
             ),
-          );
+          ),
+        );
+      },
+    );
+
+    if (!mounted || action == null) return;
+    if (action == 'edit') {
+      await _editExistingEntry(entry);
+    } else if (action == 'delete') {
+      await _deleteEntry(entry);
     }
   }
 
@@ -496,7 +589,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${entry.foodName} removido.'),
+        content: const Text('Item removido'),
         action: SnackBarAction(
           label: 'Desfazer',
           onPressed: () {
@@ -777,6 +870,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ),
                   onEditEntry: _editExistingEntry,
                   onDeleteEntry: _deleteEntry,
+                  onLongPressEntry: _showEntryContextMenu,
                   onSaveAsFavorite: () =>
                       _saveMealAsFavorite(mealType, mealEntries),
                 ),

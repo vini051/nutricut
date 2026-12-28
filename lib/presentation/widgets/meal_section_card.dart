@@ -12,6 +12,7 @@ class MealSectionCard extends StatefulWidget {
   final VoidCallback onAddToMeal;
   final ValueChanged<MealLogEntry> onEditEntry;
   final ValueChanged<MealLogEntry> onDeleteEntry;
+  final ValueChanged<MealLogEntry>? onLongPressEntry;
   final VoidCallback onSaveAsFavorite;
 
   const MealSectionCard({
@@ -21,6 +22,7 @@ class MealSectionCard extends StatefulWidget {
     required this.onAddToMeal,
     required this.onEditEntry,
     required this.onDeleteEntry,
+    this.onLongPressEntry,
     required this.onSaveAsFavorite,
   });
 
@@ -176,6 +178,9 @@ class _MealSectionCardState extends State<MealSectionCard> {
               (entry) => _MealEntryRow(
                 entry: entry,
                 onTap: () => widget.onEditEntry(entry),
+                onLongPress: widget.onLongPressEntry != null
+                    ? () => widget.onLongPressEntry!(entry)
+                    : null,
                 onDelete: () => widget.onDeleteEntry(entry),
               ),
             ),
@@ -210,11 +215,13 @@ class _MealSectionCardState extends State<MealSectionCard> {
 class _MealEntryRow extends StatelessWidget {
   final MealLogEntry entry;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final VoidCallback onDelete;
 
   const _MealEntryRow({
     required this.entry,
     required this.onTap,
+    this.onLongPress,
     required this.onDelete,
   });
 
@@ -236,6 +243,7 @@ class _MealEntryRow extends StatelessWidget {
       },
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Row(

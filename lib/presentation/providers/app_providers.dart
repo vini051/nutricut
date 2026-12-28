@@ -7,6 +7,7 @@ import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/data/local/app_database.dart';
 import 'package:nutricut/data/local/secure_storage_service.dart';
+import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/remote/gemini_service.dart';
 import 'package:nutricut/data/remote/github_sync_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
@@ -55,8 +56,17 @@ final settingsRepositoryProvider = Provider<SettingsRepositoryImpl>(
   (ref) => SettingsRepositoryImpl(ref.watch(appDatabaseProvider)),
 );
 
+final geminiDebugLogStoreProvider = Provider<GeminiDebugLogStore>((ref) {
+  final store = GeminiDebugLogStore();
+  ref.onDispose(store.dispose);
+  return store;
+});
+
 final geminiServiceProvider = Provider<GeminiService>(
-  (ref) => GeminiService(secureStorage: ref.watch(secureStorageProvider)),
+  (ref) => GeminiService(
+    secureStorage: ref.watch(secureStorageProvider),
+    debugLogStore: ref.watch(geminiDebugLogStoreProvider),
+  ),
 );
 
 final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(

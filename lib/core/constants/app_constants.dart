@@ -11,12 +11,12 @@ class AppConstants {
   static const int defaultCarbsPct = 45;
   static const int defaultFatPct = 25;
 
-  // Gemini AI defaults
-  static const String defaultGeminiModel = 'gemini-2.5-flash';
+  // Gemini AI defaults (3.5 generation)
+  static const String defaultGeminiModel = 'gemini-3.5-flash-lite';
   static const List<String> suggestedGeminiModels = [
-    'gemini-2.5-flash',
-    'gemini-2.5-pro',
-    'gemini-2.0-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.5-pro',
   ];
   static const String geminiApiBaseUrl =
       'https://generativelanguage.googleapis.com/v1beta/models';
@@ -36,5 +36,5 @@ class AppConstants {
   // Local assets & SQLite
   static const String tacoAssetPath = 'assets/data/taco_base.json';
   static const String databaseFileName = 'nutricut.db';
-  static const int databaseVersion = 1;
+  static const int databaseVersion = 2;
 }
