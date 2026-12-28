@@ -1,7 +1,25 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasKeystoreProperties = keystorePropertiesFile.exists()
+if (hasKeystoreProperties) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
+val isCi = System.getenv("CI") == "true"
+if (isCi && !hasKeystoreProperties) {
+    throw GradleException(
+        "Release signing error: android/key.properties not found in CI. " +
+            "Refusing to fall back to debug signing."
+    )
 }
 
 android {
@@ -15,25 +33,48 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.nutricut.nutricut"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = maxOf(flutter.minSdkVersion, 23)
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
+        // Dynamic versionCode / versionName injected by Flutter (--build-number / --build-name / pubspec.yaml)
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            if (hasKeystoreProperties) {
+                val configuredPath = keystoreProperties.getProperty("storeFile")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "app/upload-keystore.jks"
+                val resolvedStoreFile = rootProject.file(configuredPath).let { candidate ->
+                    if (candidate.exists()) candidate else file("upload-keystore.jks")
+                }
+                if (!resolvedStoreFile.exists()) {
+                    throw GradleException(
+                        "Release keystore file not found at: ${resolvedStoreFile.absolutePath}"
+                    )
+                }
+                storeFile = resolvedStoreFile
+                storePassword = keystoreProperties.getProperty("storePassword")
+                    ?: throw GradleException("Missing storePassword in android/key.properties")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                    ?: throw GradleException("Missing keyAlias in android/key.properties")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                    ?: throw GradleException("Missing keyPassword in android/key.properties")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasKeystoreProperties) {
+                signingConfigs.getByName("release")
+            } else {
+                // Local dev fallback only; CI fails fast above when key.properties is missing
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
