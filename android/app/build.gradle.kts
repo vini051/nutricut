@@ -12,13 +12,9 @@ val keystorePropertiesFile = rootProject.file("key.properties")
 val hasKeystoreProperties = keystorePropertiesFile.exists()
 if (hasKeystoreProperties) {
     FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
-}
-
-val isCi = System.getenv("CI") == "true"
-if (isCi && !hasKeystoreProperties) {
+} else if (System.getenv("CI") == "true") {
     throw GradleException(
-        "Release signing error: android/key.properties not found in CI. " +
-            "Refusing to fall back to debug signing."
+        "key.properties não encontrado em ${keystorePropertiesFile.absolutePath}"
     )
 }
 
@@ -47,15 +43,16 @@ android {
                 val configuredPath = keystoreProperties.getProperty("storeFile")
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: "app/upload-keystore.jks"
-                val resolvedStoreFile = rootProject.file(configuredPath).let { candidate ->
-                    if (candidate.exists()) candidate else file("upload-keystore.jks")
-                }
-                if (!resolvedStoreFile.exists()) {
-                    throw GradleException(
-                        "Release keystore file not found at: ${resolvedStoreFile.absolutePath}"
+                    ?: "upload-keystore.jks"
+                val resolvedStoreFile = listOf(
+                    file(configuredPath),
+                    rootProject.file(configuredPath),
+                    rootProject.file("app/$configuredPath"),
+                ).firstOrNull { it.exists() }
+                    ?: throw GradleException(
+                        "Keystore de release não encontrado para storeFile='$configuredPath'"
                     )
-                }
+
                 storeFile = resolvedStoreFile
                 storePassword = keystoreProperties.getProperty("storePassword")
                     ?: throw GradleException("Missing storePassword in android/key.properties")
@@ -68,11 +65,11 @@ android {
     }
 
     buildTypes {
-        release {
+        getByName("release") {
             signingConfig = if (hasKeystoreProperties) {
                 signingConfigs.getByName("release")
             } else {
-                // Local dev fallback only; CI fails fast above when key.properties is missing
+                // Local developer fallback only; CI throws above if key.properties is absent
                 signingConfigs.getByName("debug")
             }
         }

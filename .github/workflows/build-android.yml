@@ -38,7 +38,7 @@ jobs:
           storePassword=$ANDROID_KEYSTORE_PASSWORD
           keyPassword=$ANDROID_KEY_PASSWORD
           keyAlias=$ANDROID_KEY_ALIAS
-          storeFile=app/upload-keystore.jks
+          storeFile=upload-keystore.jks
           EOF
           ls -lh android/app/upload-keystore.jks android/key.properties
       - name: Build Android Release APK
@@ -53,33 +53,31 @@ jobs:
           set -euo pipefail
           APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
 
-          echo "=== Verifying APK Signing Certificate ==="
-          CERT_INFO=$(keytool -printcert -jarfile "$APK_PATH")
+          echo "=== Verifying APK Signing Certificate (apksigner v1/v2/v3) ==="
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner não encontrado em $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_PATH")
           echo "$CERT_INFO"
 
-          if echo "$CERT_INFO" | grep -qi "Android Debug"; then
-            echo "::error::APK was signed with Android Debug certificate!"
+          if echo "$CERT_INFO" | grep -iq "Android Debug"; then
+            echo "::error::APK assinado com certificado Android Debug!"
             exit 1
           fi
-          if ! echo "$CERT_INFO" | grep -q "CN=NutriCut"; then
-            echo "::error::Expected signing certificate containing CN=NutriCut!"
-            exit 1
-          fi
-
-          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
-          if [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            echo "=== apksigner verify ==="
-            "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$APK_PATH"
-          fi
+          echo "$CERT_INFO" | grep -iq "CN=NutriCut" || { echo "::error::Certificado inválido! Esperado CN=NutriCut."; exit 1; }
 
           echo "=== Verifying APK VersionCode ==="
-          if [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
-            BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH" | head -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
             echo "$BADGING"
             ACTUAL_VC=$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
             echo "Embedded versionCode: $ACTUAL_VC (expected: ${{ github.run_number }})"
             if [ "$ACTUAL_VC" != "${{ github.run_number }}" ]; then
-              echo "::error::APK versionCode ($ACTUAL_VC) does not match github.run_number (${{ github.run_number }})!"
+              echo "::error::APK versionCode ($ACTUAL_VC) não corresponde ao github.run_number (${{ github.run_number }})!"
               exit 1
             fi
           fi
