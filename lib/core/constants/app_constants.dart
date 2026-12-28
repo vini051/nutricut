@@ -21,9 +21,10 @@ class AppConstants {
   static const String geminiApiBaseUrl =
       'https://generativelanguage.googleapis.com/v1beta/models';
 
-  // Open Food Facts API (v2)
+  // Open Food Facts API (v2 barcode + Brazil search)
   static const String openFoodFactsBaseUrl =
       'https://world.openfoodfacts.org/api/v2/product';
+  static const String openFoodFactsBrHost = 'br.openfoodfacts.org';
   static const String userAgent = 'NutriCut/1.0 (Flutter Local-First Nutrition Tracker)';
 
   // GitHub Sync defaults

@@ -162,7 +162,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
         items: parsed.items,
         mealType: widget.defaultMealType ?? parsed.suggestedMealType,
         headerBadgeText: 'IA Gemini',
-        transcriptOrSummary: parsed.transcriptOrSummary,
+        transcriptOrSummary: parsed.verbatimTranscript,
         confidenceNote: parsed.confidenceNote,
       );
 

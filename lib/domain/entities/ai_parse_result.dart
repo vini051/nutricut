@@ -1,6 +1,50 @@
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
+/// Origin of the nutritional values attached to a draft item in review.
+/// Matches the Agentic RAG source precedence: CUSTOM > TACO > OPEN_FOOD_FACTS > AI_ESTIMATE.
+enum NutritionDataSource {
+  custom('CUSTOM', 'Base Pessoal'),
+  taco('TACO', 'TACO'),
+  openFoodFacts('OPEN_FOOD_FACTS', 'OpenFoodFacts'),
+  aiEstimate('AI_ESTIMATE', 'Estimativa IA');
+
+  const NutritionDataSource(this.apiValue, this.displayLabel);
+
+  final String apiValue;
+  final String displayLabel;
+
+  static NutritionDataSource fromApiValue(String? raw) {
+    final normalized = (raw ?? '').trim().toUpperCase();
+    for (final value in NutritionDataSource.values) {
+      if (value.apiValue == normalized) return value;
+    }
+    if (normalized.contains('CUSTOM') || normalized.contains('PESSOAL')) {
+      return NutritionDataSource.custom;
+    }
+    if (normalized.contains('TACO')) {
+      return NutritionDataSource.taco;
+    }
+    if (normalized.contains('OPEN_FOOD') || normalized.contains('OFF')) {
+      return NutritionDataSource.openFoodFacts;
+    }
+    return NutritionDataSource.aiEstimate;
+  }
+
+  static NutritionDataSource fromFoodSource(FoodSource source) {
+    switch (source) {
+      case FoodSource.taco:
+        return NutritionDataSource.taco;
+      case FoodSource.custom:
+        return NutritionDataSource.custom;
+      case FoodSource.openFoodFacts:
+        return NutritionDataSource.openFoodFacts;
+      case FoodSource.ai:
+        return NutritionDataSource.aiEstimate;
+    }
+  }
+}
+
 /// Mutable draft item shown in the Human-in-the-Loop review bottom sheet before
 /// saving to SQLite. Recalculates live macros whenever `grams` changes.
 class DraftMealItem {
@@ -16,7 +60,8 @@ class DraftMealItem {
   final double fatPer100g;
   final double fiberPer100g;
   final String? householdMeasureNote;
-  final String source; // audio_ai, vision_ai, barcode, manual, favorite
+  final String source; // input method: audio_ai, vision_ai, barcode, manual, favorite
+  final NutritionDataSource nutritionSource;
   final bool canSaveAsCustomFood;
 
   const DraftMealItem({
@@ -33,6 +78,7 @@ class DraftMealItem {
     this.fiberPer100g = 0,
     this.householdMeasureNote,
     this.source = 'manual',
+    this.nutritionSource = NutritionDataSource.aiEstimate,
     this.canSaveAsCustomFood = false,
   });
 
@@ -56,6 +102,7 @@ class DraftMealItem {
     double? fiberPer100g,
     String? householdMeasureNote,
     String? source,
+    NutritionDataSource? nutritionSource,
     bool? canSaveAsCustomFood,
   }) {
     return DraftMealItem(
@@ -72,6 +119,7 @@ class DraftMealItem {
       fiberPer100g: fiberPer100g ?? this.fiberPer100g,
       householdMeasureNote: householdMeasureNote ?? this.householdMeasureNote,
       source: source ?? this.source,
+      nutritionSource: nutritionSource ?? this.nutritionSource,
       canSaveAsCustomFood: canSaveAsCustomFood ?? this.canSaveAsCustomFood,
     );
   }
@@ -97,6 +145,7 @@ class DraftMealItem {
       fiberPer100g: food.fiberPer100g,
       householdMeasureNote: food.defaultServingLabel,
       source: source,
+      nutritionSource: NutritionDataSource.fromFoodSource(food.source),
       canSaveAsCustomFood: canSaveAsCustomFood,
     );
   }
@@ -104,13 +153,13 @@ class DraftMealItem {
 
 /// Result returned by Gemini audio, dish vision, or text fallback parsing.
 class AiMealParseResult {
-  final String? transcriptOrSummary;
+  final String? verbatimTranscript;
   final MealType suggestedMealType;
   final List<DraftMealItem> items;
   final String? confidenceNote;
 
   const AiMealParseResult({
-    this.transcriptOrSummary,
+    this.verbatimTranscript,
     required this.suggestedMealType,
     required this.items,
     this.confidenceNote,

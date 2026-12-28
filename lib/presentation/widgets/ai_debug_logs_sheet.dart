@@ -5,7 +5,8 @@ import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/data/remote/gemini_debug_log.dart';
 
 /// Discreet local debug inspector showing the last 10 Gemini REST API calls
-/// (sanitized request payload/prompt + raw response JSON) kept in memory.
+/// (FIFO ring buffer, newest first), highlighting `verbatim_transcript`,
+/// Agentic RAG `functionCall`/`functionResponse` traces, and sanitized JSON.
 class AiDebugLogsSheet extends StatelessWidget {
   final GeminiDebugLogStore store;
 
@@ -33,7 +34,7 @@ class AiDebugLogsSheet extends StatelessWidget {
         final entries = store.entries;
         return DraggableScrollableSheet(
           expand: false,
-          initialChildSize: 0.82,
+          initialChildSize: 0.85,
           minChildSize: 0.45,
           maxChildSize: 0.96,
           builder: (context, scrollController) {
@@ -71,7 +72,7 @@ class AiDebugLogsSheet extends StatelessWidget {
                               ),
                             ),
                             Text(
-                              'Armazenados apenas em memória (chaves e mídia omitidas).',
+                              'Fila FIFO em memória (chaves, mídia e thoughtSignature omitidas na UI).',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 color: scheme.onSurfaceVariant,
@@ -117,7 +118,7 @@ class AiDebugLogsSheet extends StatelessWidget {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'Use voz, foto, estimativa por texto ou "Testar Conexão" para inspecionar o payload e o JSON bruto aqui.',
+                                  'Use voz, foto, estimativa por texto ou "Testar Conexão" para inspecionar transcrição, tools RAG e JSON bruto aqui.',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 12.5,
@@ -160,43 +161,117 @@ class _DebugLogTile extends StatelessWidget {
         ? 'HTTP ${entry.statusCode}'
         : 'ERRO';
     final timeStr = DateFormat('HH:mm:ss').format(entry.timestamp.toLocal());
+    final hasTranscript =
+        entry.verbatimTranscript != null && entry.verbatimTranscript!.isNotEmpty;
 
     return Card(
       clipBehavior: Clip.antiAlias,
       child: ExpansionTile(
-        tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
-        title: Row(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: statusColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                statusLabel,
-                style: AppTheme.tabular(
-                  TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: statusColor,
+            if (hasTranscript) ...[
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.emerald.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: AppTheme.emerald.withValues(alpha: 0.28),
                   ),
                 ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                '${entry.operation} • ${entry.model}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.format_quote_rounded,
+                        size: 15,
+                        color: AppTheme.emerald,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        entry.verbatimTranscript!,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
+            ],
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    statusLabel,
+                    style: AppTheme.tabular(
+                      TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: statusColor,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${entry.operation} • ${entry.model}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (entry.toolTraces.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.skyCarbs.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      '${entry.toolTraces.length} tool',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.skyCarbs,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ],
         ),
@@ -212,21 +287,45 @@ class _DebugLogTile extends StatelessWidget {
           ),
         ),
         children: [
-          _CodeBlock(
-            title: 'Payload Enviado (Sanitizado)',
-            content: entry.requestPayloadJson,
-          ),
+          if (entry.toolTraces.isNotEmpty) ...[
+            ...entry.toolTraces.asMap().entries.map((e) {
+              final idx = e.key + 1;
+              final trace = e.value;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _CodeBlock(
+                      title:
+                          'functionCall #$idx: ${trace.toolName} (${trace.durationMs}ms)',
+                      content: trace.argumentsJson,
+                    ),
+                    const SizedBox(height: 6),
+                    _CodeBlock(
+                      title: 'functionResponse #$idx: ${trace.toolName}',
+                      content: trace.responseJson,
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
           if (entry.parsedOutputJson != null) ...[
-            const SizedBox(height: 10),
             _CodeBlock(
               title: 'JSON Estruturado Extraído',
               content: entry.parsedOutputJson!,
             ),
+            const SizedBox(height: 10),
           ],
+          _CodeBlock(
+            title: 'Payload Enviado (Sanitizado)',
+            content: entry.requestPayloadJson,
+          ),
           if (entry.rawResponseBody != null) ...[
             const SizedBox(height: 10),
             _CodeBlock(
-              title: 'Resposta Bruta da API',
+              title: 'Resposta Bruta da API (thoughtSignature omitida)',
               content: entry.rawResponseBody!,
             ),
           ],
@@ -250,15 +349,16 @@ class _CodeBlock extends StatelessWidget {
       children: [
         Row(
           children: [
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: scheme.onSurfaceVariant,
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
-            const Spacer(),
             IconButton(
               visualDensity: VisualDensity.compact,
               tooltip: 'Copiar',

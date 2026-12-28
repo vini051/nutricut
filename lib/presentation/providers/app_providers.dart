@@ -10,6 +10,7 @@ import 'package:nutricut/data/local/secure_storage_service.dart';
 import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/remote/gemini_service.dart';
 import 'package:nutricut/data/remote/github_sync_service.dart';
+import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
@@ -56,6 +57,17 @@ final settingsRepositoryProvider = Provider<SettingsRepositoryImpl>(
   (ref) => SettingsRepositoryImpl(ref.watch(appDatabaseProvider)),
 );
 
+final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(
+  (ref) => OpenFoodFactsService(),
+);
+
+final nutritionLookupServiceProvider = Provider<NutritionLookupService>(
+  (ref) => NutritionLookupService(
+    foodRepo: ref.watch(foodRepositoryProvider),
+    openFoodFacts: ref.watch(openFoodFactsServiceProvider),
+  ),
+);
+
 final geminiDebugLogStoreProvider = Provider<GeminiDebugLogStore>((ref) {
   final store = GeminiDebugLogStore();
   ref.onDispose(store.dispose);
@@ -65,12 +77,9 @@ final geminiDebugLogStoreProvider = Provider<GeminiDebugLogStore>((ref) {
 final geminiServiceProvider = Provider<GeminiService>(
   (ref) => GeminiService(
     secureStorage: ref.watch(secureStorageProvider),
+    nutritionLookup: ref.watch(nutritionLookupServiceProvider),
     debugLogStore: ref.watch(geminiDebugLogStoreProvider),
   ),
-);
-
-final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(
-  (ref) => OpenFoodFactsService(),
 );
 
 final githubSyncServiceProvider = Provider<GitHubSyncService>(

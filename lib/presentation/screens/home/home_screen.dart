@@ -106,7 +106,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         items: parsed.items,
         mealType: parsed.suggestedMealType,
         headerBadgeText: 'Voz IA',
-        transcriptOrSummary: parsed.transcriptOrSummary,
+        transcriptOrSummary: parsed.verbatimTranscript,
         confidenceNote: parsed.confidenceNote,
       );
 
@@ -379,7 +379,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           items: parsed.items,
           mealType: parsed.suggestedMealType,
           headerBadgeText: 'Visão IA',
-          transcriptOrSummary: parsed.transcriptOrSummary,
+          transcriptOrSummary: parsed.verbatimTranscript,
           confidenceNote: parsed.confidenceNote,
         );
 

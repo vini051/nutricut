@@ -171,4 +171,64 @@ void main() {
     expect(result, isNotNull);
     expect(result!.deleteRequested, isTrue);
   });
+
+  testWidgets('ReviewItemsSheet renders visual badges for CUSTOM, TACO, OPEN_FOOD_FACTS, and AI_ESTIMATE sources', (tester) async {
+    final items = [
+      sampleChicken(grams: 100).copyWith(
+        tempId: 'c1',
+        name: 'Whey Caseiro',
+        nutritionSource: NutritionDataSource.custom,
+      ),
+      sampleChicken(grams: 100).copyWith(
+        tempId: 't1',
+        name: 'Arroz Branco',
+        nutritionSource: NutritionDataSource.taco,
+      ),
+      sampleChicken(grams: 100).copyWith(
+        tempId: 'o1',
+        name: 'YoPRO Morango',
+        nutritionSource: NutritionDataSource.openFoodFacts,
+      ),
+      sampleChicken(grams: 100).copyWith(
+        tempId: 'a1',
+        name: 'Bolo Caseiro',
+        nutritionSource: NutritionDataSource.aiEstimate,
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme(),
+        home: Scaffold(
+          body: ReviewItemsSheet(
+            initialItems: items,
+            initialMealType: MealType.snack,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('source_badge_CUSTOM')), findsOneWidget);
+    expect(find.text('Base Pessoal'), findsOneWidget);
+    expect(find.byKey(const Key('source_badge_TACO')), findsOneWidget);
+    expect(find.text('TACO'), findsOneWidget);
+
+    // Scroll down for items 3 and 4
+    final list = find.byType(Scrollable).first;
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('source_badge_AI_ESTIMATE')),
+      200,
+      scrollable: list,
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const Key('source_badge_OPEN_FOOD_FACTS')),
+      findsOneWidget,
+    );
+    expect(find.text('OpenFoodFacts'), findsOneWidget);
+    expect(find.byKey(const Key('source_badge_AI_ESTIMATE')), findsOneWidget);
+    expect(find.text('Estimativa IA'), findsOneWidget);
+  });
 }

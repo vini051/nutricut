@@ -7,21 +7,30 @@ import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/data/local/secure_storage_service.dart';
 import 'package:nutricut/data/remote/gemini_debug_log.dart';
+import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
 /// Direct REST integration with Google Gemini (default `gemini-3.5-flash-lite`)
-/// enforcing strict Structured Outputs (`responseMimeType: application/json` +
-/// `responseSchema`) for deterministic, hallucination-free nutrition parsing.
-/// Also records the last 10 sanitized API calls in [GeminiDebugLogStore].
+/// using Agentic RAG via Function Calling (`lookup_nutrition_data`) and strict
+/// Structured Outputs (`responseMimeType: application/json` + `responseSchema`).
+///
+/// Preserves raw model parts verbatim across tool turns (including Gemini 3.5
+/// `thoughtSignature` fields) to prevent HTTP 400 validation errors, and records
+/// the last 10 sanitized API executions in a FIFO [GeminiDebugLogStore].
 class GeminiService {
+  static const String nutritionLookupToolName = 'lookup_nutrition_data';
+  static const int _maxToolTurns = 3;
+
   final SecureStorageService _secureStorage;
+  final NutritionLookupService? _nutritionLookup;
   final http.Client _client;
   final Uuid _uuid;
   final GeminiDebugLogStore _debugLogStore;
 
   GeminiService({
     required this._secureStorage,
+    this._nutritionLookup,
     http.Client? client,
     Uuid? uuid,
     GeminiDebugLogStore? debugLogStore,
@@ -31,20 +40,37 @@ class GeminiService {
 
   GeminiDebugLogStore get debugLogStore => _debugLogStore;
 
-  static const String coffeeAndInfusionGuidance = '''
-Regra crítica para café preto puro e infusões sem açúcar:
-- Café preto puro, café coado sem açúcar e espresso puro DEVEM usar valores biodisponíveis reais de dieta: 2 kcal, 0.1g proteína, 0.0g carboidrato e 0.0g gordura por 100ml.
-- Chás e infusões puros sem açúcar (chá verde, camomila, mate, preto, hibisco) DEVEM ter 0.0g de carboidrato, 0.0g de proteína e 0.0g de gordura (1 kcal por 100ml).
-- NUNCA use os valores da infusão laboratorial 10% da TACO (que contabilizam 1.5g-1.9g de polissacarídeos não digeríveis como carboidrato). Só adicione carboidratos/gorduras se o usuário mencionar açúcar, mel, leite, creme ou adoçante calórico.
-''';
+  static const List<Map<String, dynamic>> _nutritionToolsDeclaration = [
+    {
+      'functionDeclarations': [
+        {
+          'name': nutritionLookupToolName,
+          'description':
+              'Consulta valores nutricionais reais (por 100g/100ml) na base pessoal do usuário (CUSTOM), na Tabela TACO local (TACO) e no Open Food Facts Brasil (OPEN_FOOD_FACTS).',
+          'parameters': {
+            'type': 'OBJECT',
+            'properties': {
+              'queries': {
+                'type': 'ARRAY',
+                'items': {'type': 'STRING'},
+                'description':
+                    'Lista de termos de busca em português para cada alimento, bebida ou ingrediente identificado.',
+              },
+            },
+            'required': ['queries'],
+          },
+        },
+      ],
+    },
+  ];
 
   static const Map<String, dynamic> _mealExtractionSchema = {
     'type': 'OBJECT',
     'properties': {
-      'transcript_or_summary': {
+      'verbatim_transcript': {
         'type': 'STRING',
         'description':
-            'Transcrição breve do áudio ou descrição concisa do prato analisado em português.',
+            'Para áudio, transcreva literalmente palavra por palavra o que o usuário disse; para foto/texto, descreva em 1 frase curta.',
       },
       'suggested_meal_type': {
         'type': 'STRING',
@@ -55,7 +81,7 @@ Regra crítica para café preto puro e infusões sem açúcar:
       'confidence_note': {
         'type': 'STRING',
         'description':
-            'Breve observação opcional sobre estimativa de porções ou preparo.',
+            'Breve observação opcional sobre estimativa de porções, receitas proporcionais ou preparo.',
       },
       'items': {
         'type': 'ARRAY',
@@ -64,18 +90,23 @@ Regra crítica para café preto puro e infusões sem açúcar:
           'properties': {
             'name': {
               'type': 'STRING',
-              'description':
-                  'Nome claro do alimento em português brasileiro (ex: Peito de frango grelhado).',
+              'description': 'Nome claro do alimento ou bebida em português.',
             },
             'estimated_grams': {
               'type': 'NUMBER',
               'description':
-                  'Peso ou volume estimado da porção consumida em gramas ou ml (sempre > 0).',
+                  'Peso ou volume efetivamente consumido em gramas ou ml (sempre > 0).',
             },
             'household_measure': {
               'type': 'STRING',
               'description':
-                  'Medida caseira interpretada (ex: "2 colheres de sopa", "1 filé médio").',
+                  'Medida caseira ou fração proporcional interpretada.',
+            },
+            'source': {
+              'type': 'STRING',
+              'enum': ['CUSTOM', 'TACO', 'OPEN_FOOD_FACTS', 'AI_ESTIMATE'],
+              'description':
+                  'Fonte exata dos valores nutricionais escolhidos (precedência: CUSTOM > TACO > OPEN_FOOD_FACTS > AI_ESTIMATE).',
             },
             'kcal_per_100g': {'type': 'NUMBER'},
             'protein_per_100g': {'type': 'NUMBER'},
@@ -86,6 +117,7 @@ Regra crítica para café preto puro e infusões sem açúcar:
           'required': [
             'name',
             'estimated_grams',
+            'source',
             'kcal_per_100g',
             'protein_per_100g',
             'carbs_per_100g',
@@ -95,7 +127,13 @@ Regra crítica para café preto puro e infusões sem açúcar:
         },
       },
     },
-    'required': ['transcript_or_summary', 'suggested_meal_type', 'items'],
+    'propertyOrdering': [
+      'verbatim_transcript',
+      'suggested_meal_type',
+      'confidence_note',
+      'items',
+    ],
+    'required': ['verbatim_transcript', 'suggested_meal_type', 'items'],
   };
 
   static const Map<String, dynamic> _labelOcrSchema = {
@@ -111,8 +149,7 @@ Regra crítica para café preto puro e infusões sem açúcar:
       },
       'category': {
         'type': 'STRING',
-        'description':
-            'Categoria do alimento em português (ex: Laticínios, Suplementos, Massas e Pães, Embalados).',
+        'description': 'Categoria do alimento em português.',
       },
       'serving_g': {
         'type': 'NUMBER',
@@ -120,7 +157,7 @@ Regra crítica para café preto puro e infusões sem açúcar:
       },
       'serving_label': {
         'type': 'STRING',
-        'description': 'Descrição da porção (ex: "1 pote (160g)", "1 scoop (30g)").',
+        'description': 'Descrição da porção informada na embalagem.',
       },
       'kcal_per_100g': {'type': 'NUMBER'},
       'protein_per_100g': {'type': 'NUMBER'},
@@ -149,6 +186,27 @@ Regra crítica para café preto puro e infusões sem açúcar:
     'required': ['ok'],
   };
 
+  /// Architectural, food-agnostic Agentic RAG system instruction shared across
+  /// audio, dish vision, and free-text nutrition extraction.
+  String _buildAgenticMealSystemPrompt({
+    required String inputModeInstruction,
+    required String suggestedDefaultMealType,
+    required String hhmm,
+  }) {
+    return '''
+Você é o motor nutricional estruturado do aplicativo NutriCut.
+$inputModeInstruction
+
+Diretrizes arquiteturais obrigatórias:
+1. Ferramenta obrigatória: Antes de gerar o JSON final, chame obrigatoriamente a ferramenta `$nutritionLookupToolName` enviando em `queries` todos os alimentos, bebidas e ingredientes distintos identificados.
+2. Precedência estrita de fonte: Utilize os valores nutricionais por 100g/100ml retornados por `$nutritionLookupToolName` seguindo rigorosamente a prioridade `CUSTOM` > `TACO` > `OPEN_FOOD_FACTS`, marcando o campo `source` de cada item com a fonte correspondente. Utilize conhecimento paramétrico próprio (`AI_ESTIMATE`) somente como último fallback quando nenhum candidato compatível for retornado.
+3. Porções e receitas proporcionais: Converta medidas caseiras para gramas ou ml realistas. Quando o usuário narrar uma receita completa (lista total de ingredientes) e informar a fração, percentual ou número de fatias consumidas (ex: 1/4, 30%, 1 fatia de 6), calcule e retorne a gramatura proporcional exata efetivamente consumida de cada ingrediente.
+4. Transcrição: Para áudio, transcreva literalmente palavra por palavra o que o usuário disse em `verbatim_transcript`; para foto/texto, descreva em 1 frase curta.
+5. Período da refeição: Defina `suggested_meal_type` (breakfast, lunch, snack, dinner, supper) pelo contexto; se não for informado, use "$suggestedDefaultMealType" (horário atual: $hhmm).
+6. Nunca invente itens ausentes na entrada. Retorne estritamente o JSON conforme o schema.
+''';
+  }
+
   Future<String> _requireApiKey({String? override}) async {
     final key = (override != null && override.trim().isNotEmpty)
         ? override.trim()
@@ -169,15 +227,16 @@ Regra crítica para café preto puro e infusões sem açúcar:
     required String model,
   }) async {
     final apiKey = await _requireApiKey(override: apiKeyOverride);
-    final data = await _generateStructuredJson(
+    final data = await _executeStructuredConversation(
       operation: 'test_connection',
       apiKey: apiKey,
       model: model,
       systemInstruction: 'Responda apenas com JSON válido indicando ok=true.',
-      parts: const [
+      userParts: const [
         {'text': 'Ping de conexão do aplicativo NutriCut. Retorne ok: true.'},
       ],
       responseSchema: _pingSchema,
+      enableNutritionTool: false,
       timeout: const Duration(seconds: 20),
     );
     final ok = data['ok'] == true;
@@ -190,8 +249,7 @@ Regra crítica para café preto puro e infusões sem açúcar:
     return 'Conexão validada com sucesso usando $model!';
   }
 
-  /// Mode 1: Audio Base64 -> extracts spoken foods, converts household measures
-  /// to grams/ml, suggests meal period, and calculates TACO/USDA per-100g macros.
+  /// Mode 1: Audio Base64 -> Agentic RAG (`lookup_nutrition_data`) -> Structured JSON.
   Future<AiMealParseResult> parseAudioMeal({
     required Uint8List audioBytes,
     String mimeType = 'audio/mp4',
@@ -204,22 +262,17 @@ Regra crítica para café preto puro e infusões sem açúcar:
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
-    final data = await _generateStructuredJson(
+    final data = await _executeStructuredConversation(
       operation: 'audio_meal',
       apiKey: apiKey,
       model: model,
-      systemInstruction: '''
-Você é um nutricionista esportivo brasileiro especialista em dietas cutting e na Tabela TACO (UNICAMP) e USDA.
-Ouça atentamente o áudio em português do usuário descrevendo o que comeu ou bebeu.
-Regras obrigatórias:
-1. Extraia TODOS os alimentos e bebidas mencionados (inclusive azeite, manteiga, molhos, açúcar ou suplementos se citados).
-2. Converta medidas caseiras brasileiras para gramas ou ml realistas (ex: 1 colher de sopa de arroz cozido = 25g, 1 concha média de feijão = 140g, 1 filé médio de frango grelhado = 150g, 1 ovo médio = 50g, 1 scoop de whey = 30g, 1 pão francês = 50g, 1 copo americano = 200ml).
-3. Calcule os macronutrientes EXATOS POR 100g (kcal, proteínas, carboidratos, gorduras e fibras) usando prioritariamente valores da Tabela TACO brasileira (e USDA quando ausente).
-4. Determine suggested_meal_type (breakfast, lunch, snack, dinner, supper) pelo contexto falado; se o usuário não mencionar o período, use "$suggestedDefault" (horário atual: $hhmm).
-5. Nunca invente alimentos não citados. Retorne sempre JSON estrito conforme o schema.
-$coffeeAndInfusionGuidance
-''',
-      parts: [
+      systemInstruction: _buildAgenticMealSystemPrompt(
+        inputModeInstruction:
+            'Analise o áudio em português gravado pelo usuário descrevendo sua refeição, bebida ou receita consumida.',
+        suggestedDefaultMealType: suggestedDefault,
+        hhmm: hhmm,
+      ),
+      userParts: [
         {
           'inline_data': {
             'mime_type': mimeType,
@@ -228,17 +281,21 @@ $coffeeAndInfusionGuidance
         },
         {
           'text':
-              'Transcreva e extraia todos os alimentos, pesos estimados em gramas e macros por 100g desta gravação.',
+              'Consulte os dados nutricionais pela ferramenta e retorne a transcrição literal e os itens estruturados desta gravação.',
         },
       ],
       responseSchema: _mealExtractionSchema,
+      enableNutritionTool: _nutritionLookup != null,
     );
 
-    return _mapMealParseResult(data, source: 'audio_ai', fallbackTime: refTime);
+    return _mapMealParseResult(
+      data,
+      inputSource: 'audio_ai',
+      fallbackTime: refTime,
+    );
   }
 
-  /// Mode 2A: Computer Vision (Dish photo) -> identifies foods on plate,
-  /// visually estimates weights in grams, and returns per-100g macros.
+  /// Mode 2A: Computer Vision (Dish photo) -> Agentic RAG -> Structured JSON.
   Future<AiMealParseResult> parseDishPhoto({
     required Uint8List imageBytes,
     String mimeType = 'image/jpeg',
@@ -251,22 +308,17 @@ $coffeeAndInfusionGuidance
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
-    final data = await _generateStructuredJson(
+    final data = await _executeStructuredConversation(
       operation: 'dish_photo',
       apiKey: apiKey,
       model: model,
-      systemInstruction: '''
-Você é um nutricionista esportivo brasileiro especialista em análise visual de refeições e na Tabela TACO (UNICAMP).
-Analise a foto do prato/refeição enviada pelo usuário.
-Regras obrigatórias:
-1. Identifique cada alimento visível no prato ou embalagem separadamente (ex: arroz branco cozido, feijão carioca, peito de frango grelhado, salada de alface e tomate, azeite visível).
-2. Estime visualmente o peso em gramas de cada porção usando o tamanho do prato, talheres ou recipientes como referência de escala.
-3. Forneça os macronutrientes por 100g conforme a Tabela TACO/USDA.
-4. Sugira suggested_meal_type adequado (padrão para $hhmm: "$suggestedDefault").
-5. Seja realista e conservador (sem subestimar gorduras de preparo evidentes). Retorne JSON estrito.
-$coffeeAndInfusionGuidance
-''',
-      parts: [
+      systemInstruction: _buildAgenticMealSystemPrompt(
+        inputModeInstruction:
+            'Analise a foto da refeição enviada, identifique cada item visível e estime visualmente o peso em gramas/ml usando utensílios e recipientes como referência de escala.',
+        suggestedDefaultMealType: suggestedDefault,
+        hhmm: hhmm,
+      ),
+      userParts: [
         {
           'inline_data': {
             'mime_type': mimeType,
@@ -275,17 +327,21 @@ $coffeeAndInfusionGuidance
         },
         {
           'text':
-              'Identifique todos os alimentos visíveis nesta foto, estime o peso de cada item em gramas e forneça os macros por 100g.',
+              'Identifique os itens visíveis na foto, consulte os macros pela ferramenta e retorne o JSON estruturado.',
         },
       ],
       responseSchema: _mealExtractionSchema,
+      enableNutritionTool: _nutritionLookup != null,
     );
 
-    return _mapMealParseResult(data, source: 'vision_ai', fallbackTime: refTime);
+    return _mapMealParseResult(
+      data,
+      inputSource: 'vision_ai',
+      fallbackTime: refTime,
+    );
   }
 
-  /// Mode 2B: Computer Vision (Nutrition Facts Label OCR) -> reads Brazilian
-  /// "Informação Nutricional" tables and normalizes all macros to 100g/100ml.
+  /// Mode 2B: Computer Vision (Nutrition Facts Label OCR) -> normalizes to 100g/100ml.
   Future<NutritionLabelOcrResult> parseNutritionLabelPhoto({
     required Uint8List imageBytes,
     String mimeType = 'image/jpeg',
@@ -293,7 +349,7 @@ $coffeeAndInfusionGuidance
   }) async {
     final apiKey = await _requireApiKey();
 
-    final data = await _generateStructuredJson(
+    final data = await _executeStructuredConversation(
       operation: 'label_ocr',
       apiKey: apiKey,
       model: model,
@@ -302,12 +358,11 @@ Você é um especialista em OCR de tabelas nutricionais brasileiras (padrão ANV
 Leia a tabela nutricional e o nome/marca do produto na imagem.
 Regras obrigatórias:
 1. Extraia os valores EXATAMENTE POR 100g (ou 100ml). Se a tabela mostrar a coluna "Por 100g" ou "Por 100ml", use-a diretamente.
-2. Se a tabela mostrar apenas valores por porção (ex: porção de 30g), faça a regra de três exata para normalizar para 100g (valor_100g = valor_porcao * 100 / porcao_g).
+2. Se a tabela mostrar apenas valores por porção, normalize proporcionalmente para 100g (valor_100g = valor_porcao * 100 / porcao_g).
 3. Converta kJ para kcal (kcal = kJ / 4.184) caso kcal não esteja explícito.
-4. Informe também serving_g (tamanho da porção da embalagem) e serving_label (ex: "1 pote (160g)").
-5. Retorne JSON estrito conforme o schema.
+4. Informe também serving_g e serving_label. Retorne JSON estrito conforme o schema.
 ''',
-      parts: [
+      userParts: [
         {
           'inline_data': {
             'mime_type': mimeType,
@@ -320,6 +375,7 @@ Regras obrigatórias:
         },
       ],
       responseSchema: _labelOcrSchema,
+      enableNutritionTool: false,
     );
 
     return NutritionLabelOcrResult(
@@ -338,7 +394,7 @@ Regras obrigatórias:
     );
   }
 
-  /// Layer 3 Fallback: Free-text food or full meal description estimation using TACO/USDA.
+  /// Layer 3 Fallback: Free-text meal or recipe description -> Agentic RAG -> Structured JSON.
   Future<AiMealParseResult> parseTextMealFallback({
     required String description,
     required String model,
@@ -347,34 +403,44 @@ Regras obrigatórias:
     final apiKey = await _requireApiKey();
     final refTime = now ?? DateTime.now();
     final suggestedDefault = AppDateUtils.suggestMealTypeForTime(refTime).key;
+    final hhmm =
+        '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
-    final data = await _generateStructuredJson(
+    final data = await _executeStructuredConversation(
       operation: 'text_fallback',
       apiKey: apiKey,
       model: model,
-      systemInstruction: '''
-Você é um nutricionista brasileiro especialista na Tabela TACO (UNICAMP) e USDA.
-O usuário digitou livremente um alimento ou refeição que não estava na busca local.
-Converta medidas caseiras para gramas, quebre pratos compostos em itens claros quando apropriado e calcule os macros por 100g com alta precisão.
-Use "$suggestedDefault" como suggested_meal_type caso o texto não indique o período.
-$coffeeAndInfusionGuidance
-''',
-      parts: [
-        {'text': 'Alimento ou refeição informada pelo usuário: $description'},
+      systemInstruction: _buildAgenticMealSystemPrompt(
+        inputModeInstruction:
+            'Analise a descrição textual da refeição, alimento ou receita enviada pelo usuário.',
+        suggestedDefaultMealType: suggestedDefault,
+        hhmm: hhmm,
+      ),
+      userParts: [
+        {'text': 'Descrição informada pelo usuário: $description'},
       ],
       responseSchema: _mealExtractionSchema,
+      enableNutritionTool: _nutritionLookup != null,
     );
 
-    return _mapMealParseResult(data, source: 'text_ai', fallbackTime: refTime);
+    return _mapMealParseResult(
+      data,
+      inputSource: 'text_ai',
+      fallbackTime: refTime,
+    );
   }
 
-  Future<Map<String, dynamic>> _generateStructuredJson({
+  /// Multi-turn Gemini REST execution loop supporting Function Calling +
+  /// Structured Outputs while preserving exact raw model parts (including
+  /// Gemini 3.5 `thoughtSignature`) verbatim across turns.
+  Future<Map<String, dynamic>> _executeStructuredConversation({
     required String operation,
     required String apiKey,
     required String model,
     required String systemInstruction,
-    required List<Map<String, dynamic>> parts,
+    required List<Map<String, dynamic>> userParts,
     required Map<String, dynamic> responseSchema,
+    required bool enableNutritionTool,
     Duration timeout = const Duration(seconds: 60),
   }) async {
     final cleanModel = model.trim().isEmpty
@@ -384,170 +450,215 @@ $coffeeAndInfusionGuidance
       '${AppConstants.geminiApiBaseUrl}/$cleanModel:generateContent',
     );
 
-    final body = <String, dynamic>{
-      'system_instruction': {
-        'parts': [
-          {'text': systemInstruction},
-        ],
+    final contents = <Map<String, dynamic>>[
+      {
+        'role': 'user',
+        'parts': userParts,
       },
-      'contents': [
-        {
-          'role': 'user',
-          'parts': parts,
-        },
-      ],
-      'generationConfig': {
-        'temperature': 0.1,
-        'responseMimeType': 'application/json',
-        'responseSchema': responseSchema,
-      },
-    };
+    ];
 
-    final sanitizedPayload = GeminiDebugLogStore.formatSanitizedPayload(body);
+    final toolTraces = <GeminiToolCallTrace>[];
     final stopwatch = Stopwatch()..start();
+    var useSchemaWithTools = true;
+    Map<String, dynamic> lastRequestBody = const {};
+    int? lastStatusCode;
+    String? lastRawBody;
 
-    http.Response response;
     try {
-      response = await _client
-          .post(
-            uri,
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(timeout);
-    } catch (e) {
-      stopwatch.stop();
-      _recordDebugLog(
-        operation: operation,
-        model: cleanModel,
-        endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        errorMessage: 'Erro de rede: $e',
-        durationMs: stopwatch.elapsedMilliseconds,
-      );
-      throw AppException(
-        'Não foi possível conectar à API do Google Gemini.',
-        details: e.toString(),
-        type: AppErrorType.network,
-      );
-    }
+      for (var turn = 0; turn <= _maxToolTurns; turn++) {
+        final allowToolsThisTurn =
+            enableNutritionTool &&
+            _nutritionLookup != null &&
+            turn < _maxToolTurns;
 
-    if (response.statusCode == 401 || response.statusCode == 403) {
-      stopwatch.stop();
-      _recordDebugLog(
-        operation: operation,
-        model: cleanModel,
-        endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        errorMessage: 'HTTP ${response.statusCode}: API key inválida ou sem permissão',
-        durationMs: stopwatch.elapsedMilliseconds,
-      );
+        final includeStructuredSchema =
+            !allowToolsThisTurn || useSchemaWithTools;
+
+        final generationConfig = <String, dynamic>{
+          'temperature': 0.1,
+          if (includeStructuredSchema) 'responseMimeType': 'application/json',
+          if (includeStructuredSchema) 'responseSchema': responseSchema,
+        };
+
+        final body = <String, dynamic>{
+          'system_instruction': {
+            'parts': [
+              {'text': systemInstruction},
+            ],
+          },
+          'contents': contents,
+          if (allowToolsThisTurn) 'tools': _nutritionToolsDeclaration,
+          'generationConfig': generationConfig,
+        };
+        lastRequestBody = body;
+
+        http.Response response;
+        try {
+          response = await _client
+              .post(
+                uri,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': apiKey,
+                },
+                body: jsonEncode(body),
+              )
+              .timeout(timeout);
+        } catch (e) {
+          throw AppException(
+            'Não foi possível conectar à API do Google Gemini.',
+            details: e.toString(),
+            type: AppErrorType.network,
+          );
+        }
+
+        lastStatusCode = response.statusCode;
+        lastRawBody = response.body;
+
+        // Compatibility fallback: if an older model rejects tools + responseMimeType
+        // together on Turn 1, retry once without responseMimeType during tool turns
+        // and apply strict responseSchema on the final answer turn.
+        if (response.statusCode == 400 &&
+            allowToolsThisTurn &&
+            useSchemaWithTools &&
+            response.body.toLowerCase().contains('mime type')) {
+          useSchemaWithTools = false;
+          turn--;
+          continue;
+        }
+
+        _throwIfHttpError(response);
+
+        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+        final candidates = decoded['candidates'] as List<dynamic>?;
+        if (candidates == null || candidates.isEmpty) {
+          throw const AppException(
+            'O Gemini não retornou resultados para esta entrada.',
+            type: AppErrorType.aiParsing,
+          );
+        }
+
+        final candidate = candidates.first as Map<String, dynamic>;
+        final content = candidate['content'] as Map<String, dynamic>?;
+        final responseParts = content?['parts'] as List<dynamic>? ?? const [];
+
+        final functionCallParts = responseParts
+            .whereType<Map<String, dynamic>>()
+            .where((part) => part['functionCall'] is Map<String, dynamic>)
+            .toList();
+
+        // Tool turn: execute requested functionCall(s) while preserving the
+        // EXACT raw model content (including thoughtSignature) in history!
+        final lookup = _nutritionLookup;
+        if (functionCallParts.isNotEmpty &&
+            allowToolsThisTurn &&
+            lookup != null) {
+          final preservedModelContent = Map<String, dynamic>.from(content!);
+          preservedModelContent['role'] =
+              preservedModelContent['role'] ?? 'model';
+          contents.add(preservedModelContent);
+
+          final fnResponseParts = <Map<String, dynamic>>[];
+
+          for (final part in functionCallParts) {
+            final fnCall = part['functionCall'] as Map<String, dynamic>;
+            final fnName = (fnCall['name'] as String?) ?? '';
+            final fnId = fnCall['id'];
+            final args =
+                (fnCall['args'] as Map<String, dynamic>?) ?? const {};
+
+            final toolTimer = Stopwatch()..start();
+            Map<String, dynamic> toolOutput;
+
+            if (fnName == nutritionLookupToolName) {
+              final rawQueries = (args['queries'] as List<dynamic>? ?? const [])
+                  .map((e) => e.toString())
+                  .toList();
+              toolOutput = await lookup.lookupBatch(rawQueries);
+            } else {
+              toolOutput = {
+                'error': 'Ferramenta desconhecida: $fnName',
+              };
+            }
+            toolTimer.stop();
+
+            toolTraces.add(
+              GeminiToolCallTrace(
+                toolName: fnName,
+                argumentsJson: const JsonEncoder.withIndent('  ').convert(args),
+                responseJson:
+                    const JsonEncoder.withIndent('  ').convert(toolOutput),
+                durationMs: toolTimer.elapsedMilliseconds,
+              ),
+            );
+
+            final fnRespPayload = <String, dynamic>{
+              'name': fnName,
+              'id': ?fnId,
+              'response': toolOutput,
+            };
+            fnResponseParts.add({'functionResponse': fnRespPayload});
+          }
+
+          contents.add({
+            'role': 'user',
+            'parts': fnResponseParts,
+          });
+          continue;
+        }
+
+        // Final structured JSON turn: pick non-thought text part
+        final text = _extractFinalText(responseParts);
+        if (text == null || text.trim().isEmpty) {
+          throw const AppException(
+            'Resposta vazia do modelo Gemini.',
+            type: AppErrorType.aiParsing,
+          );
+        }
+
+        final cleaned = text
+            .trim()
+            .replaceAll(RegExp(r'^```json\s*'), '')
+            .replaceAll(RegExp(r'^```\s*'), '')
+            .replaceAll(RegExp(r'\s*```$'), '');
+        final parsed = jsonDecode(cleaned) as Map<String, dynamic>;
+
+        stopwatch.stop();
+        _recordDebugLog(
+          operation: operation,
+          model: cleanModel,
+          endpoint: uri.toString(),
+          verbatimTranscript: (parsed['verbatim_transcript'] as String?)?.trim(),
+          toolTraces: toolTraces,
+          requestPayloadJson:
+              GeminiDebugLogStore.formatSanitizedPayload(lastRequestBody),
+          statusCode: lastStatusCode,
+          rawResponseBody:
+              GeminiDebugLogStore.formatSanitizedRawResponse(lastRawBody),
+          parsedOutputJson: const JsonEncoder.withIndent('  ').convert(parsed),
+          durationMs: stopwatch.elapsedMilliseconds,
+        );
+        return parsed;
+      }
+
       throw const AppException(
-        'Chave da API Gemini inválida ou sem permissão.',
-        details: 'Verifique sua GEMINI_API_KEY nas Configurações.',
-        type: AppErrorType.missingApiKey,
-      );
-    }
-    if (response.statusCode == 429) {
-      stopwatch.stop();
-      _recordDebugLog(
-        operation: operation,
-        model: cleanModel,
-        endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        errorMessage: 'HTTP 429: Rate limit atingido',
-        durationMs: stopwatch.elapsedMilliseconds,
-      );
-      throw const AppException(
-        'Limite de requisições do Gemini atingido.',
-        details: 'Aguarde alguns segundos e tente novamente.',
-        type: AppErrorType.rateLimit,
-      );
-    }
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      stopwatch.stop();
-      String? apiErr;
-      try {
-        final errJson = jsonDecode(response.body) as Map<String, dynamic>;
-        apiErr = (errJson['error'] as Map<String, dynamic>?)?['message']
-            as String?;
-      } catch (_) {}
-      _recordDebugLog(
-        operation: operation,
-        model: cleanModel,
-        endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        errorMessage: apiErr ?? 'HTTP ${response.statusCode}',
-        durationMs: stopwatch.elapsedMilliseconds,
-      );
-      throw AppException(
-        'Erro na API Gemini (HTTP ${response.statusCode}).',
-        details: apiErr ?? response.body,
+        'O Gemini excedeu o número máximo de chamadas de ferramenta.',
         type: AppErrorType.aiParsing,
       );
-    }
-
-    try {
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final candidates = decoded['candidates'] as List<dynamic>?;
-      if (candidates == null || candidates.isEmpty) {
-        throw const AppException(
-          'O Gemini não retornou resultados para esta entrada.',
-          type: AppErrorType.aiParsing,
-        );
-      }
-      final content =
-          (candidates.first as Map<String, dynamic>)['content']
-              as Map<String, dynamic>?;
-      final responseParts = content?['parts'] as List<dynamic>?;
-      final text =
-          (responseParts?.first as Map<String, dynamic>?)?['text'] as String?;
-      if (text == null || text.trim().isEmpty) {
-        throw const AppException(
-          'Resposta vazia do modelo Gemini.',
-          type: AppErrorType.aiParsing,
-        );
-      }
-
-      // Defensive cleanup in case a custom model wraps JSON in markdown fences
-      final cleaned = text
-          .trim()
-          .replaceAll(RegExp(r'^```json\s*'), '')
-          .replaceAll(RegExp(r'^```\s*'), '')
-          .replaceAll(RegExp(r'\s*```$'), '');
-      final parsed = jsonDecode(cleaned) as Map<String, dynamic>;
-
-      stopwatch.stop();
-      _recordDebugLog(
-        operation: operation,
-        model: cleanModel,
-        endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        parsedOutputJson: const JsonEncoder.withIndent('  ').convert(parsed),
-        durationMs: stopwatch.elapsedMilliseconds,
-      );
-      return parsed;
     } on AppException catch (e) {
       stopwatch.stop();
       _recordDebugLog(
         operation: operation,
         model: cleanModel,
         endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        errorMessage: e.message,
+        toolTraces: toolTraces,
+        requestPayloadJson:
+            GeminiDebugLogStore.formatSanitizedPayload(lastRequestBody),
+        statusCode: lastStatusCode,
+        rawResponseBody: lastRawBody != null
+            ? GeminiDebugLogStore.formatSanitizedRawResponse(lastRawBody)
+            : null,
+        errorMessage: e.details != null ? '${e.message} (${e.details})' : e.message,
         durationMs: stopwatch.elapsedMilliseconds,
       );
       rethrow;
@@ -557,10 +668,14 @@ $coffeeAndInfusionGuidance
         operation: operation,
         model: cleanModel,
         endpoint: uri.toString(),
-        requestPayloadJson: sanitizedPayload,
-        statusCode: response.statusCode,
-        rawResponseBody: response.body,
-        errorMessage: 'Falha ao decodificar JSON: $e',
+        toolTraces: toolTraces,
+        requestPayloadJson:
+            GeminiDebugLogStore.formatSanitizedPayload(lastRequestBody),
+        statusCode: lastStatusCode,
+        rawResponseBody: lastRawBody != null
+            ? GeminiDebugLogStore.formatSanitizedRawResponse(lastRawBody)
+            : null,
+        errorMessage: 'Falha ao interpretar JSON do Gemini: $e',
         durationMs: stopwatch.elapsedMilliseconds,
       );
       throw AppException(
@@ -571,10 +686,57 @@ $coffeeAndInfusionGuidance
     }
   }
 
+  /// Extracts the final text output, ignoring internal thinking parts (`thought: true`).
+  String? _extractFinalText(List<dynamic> parts) {
+    final mapParts = parts.whereType<Map<String, dynamic>>().toList();
+    for (final part in mapParts.reversed) {
+      if (part['thought'] == true) continue;
+      final text = part['text'] as String?;
+      if (text != null && text.trim().isNotEmpty) return text;
+    }
+    for (final part in mapParts) {
+      final text = part['text'] as String?;
+      if (text != null && text.trim().isNotEmpty) return text;
+    }
+    return null;
+  }
+
+  void _throwIfHttpError(http.Response response) {
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw const AppException(
+        'Chave da API Gemini inválida ou sem permissão.',
+        details: 'Verifique sua GEMINI_API_KEY nas Configurações.',
+        type: AppErrorType.missingApiKey,
+      );
+    }
+    if (response.statusCode == 429) {
+      throw const AppException(
+        'Limite de requisições do Gemini atingido.',
+        details: 'Aguarde alguns segundos e tente novamente.',
+        type: AppErrorType.rateLimit,
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      String? apiErr;
+      try {
+        final errJson = jsonDecode(response.body) as Map<String, dynamic>;
+        apiErr = (errJson['error'] as Map<String, dynamic>?)?['message']
+            as String?;
+      } catch (_) {}
+      throw AppException(
+        'Erro na API Gemini (HTTP ${response.statusCode}).',
+        details: apiErr ?? response.body,
+        type: AppErrorType.aiParsing,
+      );
+    }
+  }
+
   void _recordDebugLog({
     required String operation,
     required String model,
     required String endpoint,
+    String? verbatimTranscript,
+    List<GeminiToolCallTrace> toolTraces = const [],
     required String requestPayloadJson,
     int? statusCode,
     String? rawResponseBody,
@@ -589,6 +751,8 @@ $coffeeAndInfusionGuidance
         operation: operation,
         model: model,
         endpoint: endpoint,
+        verbatimTranscript: verbatimTranscript,
+        toolTraces: List.unmodifiable(toolTraces),
         requestPayloadJson: requestPayloadJson,
         statusCode: statusCode,
         rawResponseBody: rawResponseBody,
@@ -601,7 +765,7 @@ $coffeeAndInfusionGuidance
 
   AiMealParseResult _mapMealParseResult(
     Map<String, dynamic> data, {
-    required String source,
+    required String inputSource,
     required DateTime fallbackTime,
   }) {
     final rawItems = (data['items'] as List<dynamic>? ?? []);
@@ -613,6 +777,9 @@ $coffeeAndInfusionGuidance
       if (name.isEmpty) continue;
       final grams = _safeDouble(map['estimated_grams'], fallback: 100)
           .clamp(1.0, 5000.0);
+      final nutritionSource = NutritionDataSource.fromApiValue(
+        map['source'] as String?,
+      );
       items.add(
         DraftMealItem(
           tempId: _uuid.v4(),
@@ -624,8 +791,11 @@ $coffeeAndInfusionGuidance
           fatPer100g: _safeDouble(map['fat_per_100g']),
           fiberPer100g: _safeDouble(map['fiber_per_100g']),
           householdMeasureNote: (map['household_measure'] as String?)?.trim(),
-          source: source,
-          canSaveAsCustomFood: true,
+          source: inputSource,
+          nutritionSource: nutritionSource,
+          canSaveAsCustomFood:
+              nutritionSource == NutritionDataSource.aiEstimate ||
+              nutritionSource == NutritionDataSource.openFoodFacts,
         ),
       );
     }
@@ -643,8 +813,13 @@ $coffeeAndInfusionGuidance
         ? MealType.fromKey(suggestedRaw)
         : AppDateUtils.suggestMealTypeForTime(fallbackTime);
 
+    final transcript =
+        ((data['verbatim_transcript'] ?? data['transcript_or_summary'])
+                as String?)
+            ?.trim();
+
     return AiMealParseResult(
-      transcriptOrSummary: (data['transcript_or_summary'] as String?)?.trim(),
+      verbatimTranscript: transcript,
       suggestedMealType: mealType,
       items: items,
       confidenceNote: (data['confidence_note'] as String?)?.trim(),

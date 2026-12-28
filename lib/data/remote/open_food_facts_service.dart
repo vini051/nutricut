@@ -5,8 +5,8 @@ import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 
-/// Layer 2 nutritional data source: Open Food Facts v2 API for packaged
-/// Brazilian and international barcode lookups.
+/// Layer 2 nutritional data source: Open Food Facts v2 API for barcode lookup
+/// and Open Food Facts Brasil text search for branded/packaged products.
 class OpenFoodFactsService {
   final http.Client _client;
   final Uuid _uuid;
@@ -74,16 +74,93 @@ class OpenFoodFactsService {
     }
 
     final product = decoded['product'] as Map<String, dynamic>;
+    final parsed = _parseProductMap(product, fallbackBarcode: barcode);
+    if (parsed == null) {
+      throw AppException(
+        'Dados nutricionais incompletos para o produto $barcode.',
+        type: AppErrorType.notFound,
+      );
+    }
+    return parsed;
+  }
+
+  /// Queries Open Food Facts Brasil for branded/packaged products using a short
+  /// timeout so Agentic RAG tool execution stays fast and never blocks offline UX.
+  Future<List<FoodItem>> searchProductsBrazil(
+    String query, {
+    int pageSize = 3,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const [];
+
+    final uri = Uri.https(
+      AppConstants.openFoodFactsBrHost,
+      '/cgi/search.pl',
+      {
+        'search_terms': trimmed,
+        'search_simple': '1',
+        'action': 'process',
+        'json': '1',
+        'page_size': '$pageSize',
+        'fields':
+            'code,product_name,product_name_pt,brands,serving_quantity,serving_size,nutriments',
+      },
+    );
+
+    try {
+      final response = await _client
+          .get(
+            uri,
+            headers: {
+              'User-Agent': AppConstants.userAgent,
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(timeout);
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return const [];
+      }
+
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      final rawProducts = decoded['products'] as List<dynamic>? ?? const [];
+
+      final results = <FoodItem>[];
+      for (final raw in rawProducts) {
+        if (raw is! Map<String, dynamic>) continue;
+        final item = _parseProductMap(raw, requireNutriments: true);
+        if (item != null) {
+          results.add(item);
+        }
+        if (results.length >= pageSize) break;
+      }
+      return results;
+    } catch (_) {
+      // Graceful fallback on timeout, DNS, or offline network
+      return const [];
+    }
+  }
+
+  FoodItem? _parseProductMap(
+    Map<String, dynamic> product, {
+    String? fallbackBarcode,
+    bool requireNutriments = false,
+  }) {
     final nutriments =
         (product['nutriments'] as Map<String, dynamic>?) ?? const {};
 
+    final barcode =
+        ((product['code'] as String?) ?? fallbackBarcode ?? '').trim();
     final ptName = (product['product_name_pt'] as String?)?.trim();
     final genericName = (product['product_name'] as String?)?.trim();
     final name = (ptName != null && ptName.isNotEmpty)
         ? ptName
         : ((genericName != null && genericName.isNotEmpty)
             ? genericName
-            : 'Produto $barcode');
+            : (barcode.isNotEmpty ? 'Produto $barcode' : ''));
+
+    if (name.isEmpty) return null;
 
     final brands = (product['brands'] as String?)?.trim();
     final protein = _readNum(nutriments, 'proteins_100g');
@@ -101,6 +178,14 @@ class OpenFoodFactsService {
       }
     }
 
+    if (requireNutriments &&
+        kcal <= 0 &&
+        protein <= 0 &&
+        carbs <= 0 &&
+        fat <= 0) {
+      return null;
+    }
+
     final servingQty = _parseServingQuantity(
       product['serving_quantity'],
       product['serving_size'] as String?,
@@ -108,11 +193,13 @@ class OpenFoodFactsService {
     final servingLabel = (product['serving_size'] as String?)?.trim();
 
     return FoodItem(
-      id: 'off_${barcode}_${_uuid.v4().substring(0, 8)}',
+      id: barcode.isNotEmpty
+          ? 'off_${barcode}_${_uuid.v4().substring(0, 8)}'
+          : 'off_${_uuid.v4().substring(0, 12)}',
       name: name,
       brand: (brands != null && brands.isNotEmpty) ? brands : null,
       category: 'Embalados',
-      barcode: barcode,
+      barcode: barcode.isNotEmpty ? barcode : null,
       source: FoodSource.openFoodFacts,
       kcalPer100g: double.parse(kcal.toStringAsFixed(1)),
       proteinPer100g: double.parse(protein.toStringAsFixed(1)),

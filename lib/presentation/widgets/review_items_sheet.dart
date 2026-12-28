@@ -656,17 +656,26 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      item.name,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: scheme.onSurface,
-                      ),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          item.name,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                        if (!widget.highlightDeleteIcon)
+                          _NutritionSourceBadge(source: item.nutritionSource),
+                      ],
                     ),
                     if (item.householdMeasureNote != null &&
                         item.householdMeasureNote!.isNotEmpty) ...[
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 3),
                       Text(
                         item.householdMeasureNote!,
                         style: TextStyle(
@@ -866,6 +875,60 @@ class _MiniTotalPill extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _NutritionSourceBadge extends StatelessWidget {
+  final NutritionDataSource source;
+
+  const _NutritionSourceBadge({required this.source});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    late final Color accent;
+    late final IconData icon;
+
+    switch (source) {
+      case NutritionDataSource.custom:
+        accent = isDark ? const Color(0xFF818CF8) : const Color(0xFF4F46E5);
+        icon = Icons.person_outline_rounded;
+      case NutritionDataSource.taco:
+        accent = isDark ? AppTheme.emerald : AppTheme.emeraldDark;
+        icon = Icons.verified_outlined;
+      case NutritionDataSource.openFoodFacts:
+        accent = isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0D9488);
+        icon = Icons.qr_code_2_rounded;
+      case NutritionDataSource.aiEstimate:
+        accent = isDark ? AppTheme.amber : const Color(0xFFD97706);
+        icon = Icons.auto_awesome_outlined;
+    }
+
+    return Container(
+      key: Key('source_badge_${source.apiValue}'),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: isDark ? 0.16 : 0.12),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: accent.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: accent),
+          const SizedBox(width: 3),
+          Text(
+            source.displayLabel,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: accent,
+              letterSpacing: -0.1,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
