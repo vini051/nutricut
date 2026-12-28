@@ -1,0 +1,174 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/haptics.dart';
+
+/// Ergonomic Multimodal Action Dock pinned at the bottom of the Home Dashboard:
+/// - Central prominent Voice Capture CTA (tap OR press-and-hold to record)
+/// - 1-tap shortcuts for Camera (Dish/Label), Barcode Scanner, and Manual Search/Favorites
+class MultimodalBottomBar extends StatelessWidget {
+  final VoidCallback onVoiceTap;
+  final VoidCallback onCameraTap;
+  final VoidCallback onBarcodeTap;
+  final VoidCallback onSearchTap;
+  final VoidCallback onFavoritesTap;
+
+  const MultimodalBottomBar({
+    super.key,
+    required this.onVoiceTap,
+    required this.onCameraTap,
+    required this.onBarcodeTap,
+    required this.onSearchTap,
+    required this.onFavoritesTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF1A1E24) : Colors.white,
+          borderRadius: BorderRadius.circular(26),
+          border: Border.all(
+            color: scheme.outline.withValues(alpha: 0.9),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.10),
+              blurRadius: 20,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _DockShortcut(
+              icon: Icons.camera_alt_outlined,
+              label: 'Câmera',
+              onTap: () {
+                AppHaptics.selection();
+                onCameraTap();
+              },
+            ),
+            _DockShortcut(
+              icon: Icons.qr_code_scanner_rounded,
+              label: 'Código',
+              onTap: () {
+                AppHaptics.selection();
+                onBarcodeTap();
+              },
+            ),
+            // Prominent central voice button (supports tap & long-press)
+            GestureDetector(
+              onLongPressStart: (_) {
+                AppHaptics.medium();
+                onVoiceTap();
+              },
+              onTap: () {
+                AppHaptics.medium();
+                onVoiceTap();
+              },
+              child: Container(
+                height: 54,
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [AppTheme.emerald, Color(0xFF059669)],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.circular(20),
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppTheme.emerald.withValues(alpha: 0.38),
+                      blurRadius: 14,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.mic_rounded, color: Colors.white, size: 24),
+                    SizedBox(width: 6),
+                    Text(
+                      'Falar',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            _DockShortcut(
+              icon: Icons.search_rounded,
+              label: 'Buscar',
+              onTap: () {
+                AppHaptics.selection();
+                onSearchTap();
+              },
+            ),
+            _DockShortcut(
+              icon: Icons.bookmark_outline_rounded,
+              label: 'Favoritos',
+              onTap: () {
+                AppHaptics.selection();
+                onFavoritesTap();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DockShortcut extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  const _DockShortcut({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 22, color: scheme.onSurface),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

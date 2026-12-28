@@ -1,0 +1,889 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:uuid/uuid.dart';
+import 'package:nutricut/core/errors/app_exception.dart';
+import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/date_utils.dart';
+import 'package:nutricut/core/utils/haptics.dart';
+import 'package:nutricut/core/utils/permission_service.dart';
+import 'package:nutricut/domain/entities/ai_parse_result.dart';
+import 'package:nutricut/domain/entities/meal_log_entry.dart';
+import 'package:nutricut/domain/entities/meal_type.dart';
+import 'package:nutricut/domain/entities/user_settings.dart';
+import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/screens/onboarding/setup_banner.dart';
+import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
+import 'package:nutricut/presentation/screens/search/manual_search_screen.dart';
+import 'package:nutricut/presentation/screens/settings/settings_screen.dart';
+import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
+import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
+import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
+import 'package:nutricut/presentation/widgets/meal_section_card.dart';
+import 'package:nutricut/presentation/widgets/multimodal_bottom_bar.dart';
+import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
+import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
+import 'package:nutricut/presentation/widgets/sync_status_badge.dart';
+
+enum _VisionChoice {
+  dishCamera,
+  dishGallery,
+  labelCamera,
+  labelGallery,
+}
+
+class HomeScreen extends ConsumerStatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen> {
+  final ImagePicker _imagePicker = ImagePicker();
+
+  bool get _isDesktop =>
+      !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+
+  Future<void> _pickDate() async {
+    final current = ref.read(selectedDateProvider);
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: current,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+      locale: const Locale('pt', 'BR'),
+    );
+    if (picked != null) {
+      await AppHaptics.selection();
+      ref.read(selectedDateProvider.notifier).setDate(picked);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multimodal Flow 1: Voice Recording -> Gemini 2.5 Flash -> Review Sheet
+  // ---------------------------------------------------------------------------
+  Future<void> _startVoiceFlow() async {
+    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+    if (!hasKey) {
+      if (!mounted) return;
+      _showMissingGeminiKeySnackBar();
+      return;
+    }
+
+    if (!mounted) return;
+    final granted = await PermissionService.ensureMicrophonePermission(context);
+    if (!granted || !mounted) return;
+
+    final audio = await AudioRecordingSheet.show(context);
+    if (audio == null || !mounted) return;
+
+    final settings = await ref.read(settingsProvider.future);
+    if (!mounted) return;
+
+    unawaited(
+      AiProcessingDialog.show(
+        context,
+        title: 'Analisando sua refeição...',
+        subtitle: 'Transcrevendo áudio e calculando macros via ${settings.geminiModel}',
+      ),
+    );
+
+    try {
+      final parsed = await ref.read(geminiServiceProvider).parseAudioMeal(
+            audioBytes: audio.bytes,
+            mimeType: audio.mimeType,
+            model: settings.geminiModel,
+          );
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+
+      final confirmed = await ReviewItemsSheet.show(
+        context,
+        items: parsed.items,
+        mealType: parsed.suggestedMealType,
+        headerBadgeText: 'Voz IA',
+        transcriptOrSummary: parsed.transcriptOrSummary,
+        confidenceNote: parsed.confidenceNote,
+      );
+
+      if (confirmed != null && mounted) {
+        await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+              items: confirmed.items,
+              mealType: confirmed.mealType,
+              saveNewCustomFoods: confirmed.saveCustomFoods,
+            );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        _showErrorSnackBar(e);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multimodal Flow 2: Computer Vision (Dish Photo OR Nutrition Label OCR)
+  // ---------------------------------------------------------------------------
+  Future<void> _startCameraFlow() async {
+    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+    if (!hasKey) {
+      if (!mounted) return;
+      _showMissingGeminiKeySnackBar();
+      return;
+    }
+
+    if (!mounted) return;
+    final choice = await showModalBottomSheet<_VisionChoice>(
+      context: context,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: scheme.outline,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Visão Computacional (Gemini)',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: scheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Escolha entre fotografar uma refeição montada ou ler uma tabela nutricional.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (!_isDesktop)
+                  ListTile(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0x2210B981),
+                      child: Icon(
+                        Icons.restaurant_rounded,
+                        color: AppTheme.emerald,
+                      ),
+                    ),
+                    title: const Text(
+                      'Fotografar Prato (Câmera)',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: const Text(
+                      'Identifica os alimentos e estima o peso em gramas',
+                    ),
+                    onTap: () => Navigator.of(ctx).pop(_VisionChoice.dishCamera),
+                  ),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0x2238BDF8),
+                    child: Icon(
+                      Icons.photo_library_outlined,
+                      color: AppTheme.skyCarbs,
+                    ),
+                  ),
+                  title: const Text(
+                    'Foto do Prato (Galeria)',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Seleciona uma foto da galeria para estimar macros',
+                  ),
+                  onTap: () => Navigator.of(ctx).pop(_VisionChoice.dishGallery),
+                ),
+                const Divider(height: 16),
+                if (!_isDesktop)
+                  ListTile(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0x22F59E0B),
+                      child: Icon(
+                        Icons.document_scanner_outlined,
+                        color: AppTheme.amber,
+                      ),
+                    ),
+                    title: const Text(
+                      'Scanner de Rótulo (Câmera)',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: const Text(
+                      'Faz OCR da tabela nutricional por 100g e salva na base',
+                    ),
+                    onTap: () =>
+                        Navigator.of(ctx).pop(_VisionChoice.labelCamera),
+                  ),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0x22A78BFA),
+                    child: Icon(
+                      Icons.image_search_outlined,
+                      color: AppTheme.violetFiber,
+                    ),
+                  ),
+                  title: const Text(
+                    'Scanner de Rótulo (Galeria)',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Importa tabela nutricional de uma foto salva',
+                  ),
+                  onTap: () =>
+                      Navigator.of(ctx).pop(_VisionChoice.labelGallery),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (choice == null || !mounted) return;
+
+    final usesCamera = choice == _VisionChoice.dishCamera ||
+        choice == _VisionChoice.labelCamera;
+    if (usesCamera) {
+      final granted = await PermissionService.ensureCameraPermission(context);
+      if (!granted || !mounted) return;
+    }
+
+    final XFile? file;
+    try {
+      file = await _imagePicker.pickImage(
+        source: usesCamera ? ImageSource.camera : ImageSource.gallery,
+        imageQuality: 82,
+        maxWidth: 1600,
+      );
+    } catch (e) {
+      if (mounted) _showErrorSnackBar(e);
+      return;
+    }
+    if (file == null || !mounted) return;
+
+    final bytes = await file.readAsBytes();
+    final settings = await ref.read(settingsProvider.future);
+    if (!mounted) return;
+
+    final isLabelMode = choice == _VisionChoice.labelCamera ||
+        choice == _VisionChoice.labelGallery;
+
+    unawaited(
+      AiProcessingDialog.show(
+        context,
+        title: isLabelMode
+            ? 'Lendo tabela nutricional...'
+            : 'Analisando seu prato...',
+        subtitle: isLabelMode
+            ? 'Convertendo rótulo para valores por 100g via OCR'
+            : 'Identificando porções e pesos estimados via ${settings.geminiModel}',
+      ),
+    );
+
+    try {
+      if (isLabelMode) {
+        final ocr = await ref
+            .read(geminiServiceProvider)
+            .parseNutritionLabelPhoto(
+              imageBytes: bytes,
+              model: settings.geminiModel,
+            );
+        if (!mounted) return;
+        Navigator.of(context, rootNavigator: true).pop();
+
+        final savedResult = await NutritionLabelEditorSheet.show(
+          context,
+          prefilled: ocr,
+        );
+        if (savedResult != null && mounted) {
+          await ref.read(foodRepositoryProvider).saveFood(savedResult.food);
+          unawaited(
+            ref.read(syncControllerProvider.notifier).triggerBackgroundPush(),
+          );
+          if (savedResult.logImmediately && mounted) {
+            final draft = DraftMealItem.fromFoodItem(
+              savedResult.food,
+              tempId: const Uuid().v4(),
+              source: 'vision_ai',
+            );
+            final confirmed = await ReviewItemsSheet.show(
+              context,
+              items: [draft],
+              mealType: AppDateUtils.suggestMealTypeForTime(),
+              headerBadgeText: 'Rótulo OCR',
+            );
+            if (confirmed != null && mounted) {
+              await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+                    items: confirmed.items,
+                    mealType: confirmed.mealType,
+                  );
+            }
+          } else if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  '${savedResult.food.name} cadastrado na sua base local!',
+                ),
+              ),
+            );
+          }
+        }
+      } else {
+        final parsed = await ref.read(geminiServiceProvider).parseDishPhoto(
+              imageBytes: bytes,
+              model: settings.geminiModel,
+            );
+        if (!mounted) return;
+        Navigator.of(context, rootNavigator: true).pop();
+
+        final confirmed = await ReviewItemsSheet.show(
+          context,
+          items: parsed.items,
+          mealType: parsed.suggestedMealType,
+          headerBadgeText: 'Visão IA',
+          transcriptOrSummary: parsed.transcriptOrSummary,
+          confidenceNote: parsed.confidenceNote,
+        );
+
+        if (confirmed != null && mounted) {
+          await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+                items: confirmed.items,
+                mealType: confirmed.mealType,
+                saveNewCustomFoods: confirmed.saveCustomFoods,
+              );
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Refeição registrada em ${confirmed.mealType.label}!',
+                ),
+              ),
+            );
+          }
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        _showErrorSnackBar(e);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multimodal Flow 3: Barcode Scanner -> Open Food Facts -> Review Sheet
+  // ---------------------------------------------------------------------------
+  Future<void> _startBarcodeFlow() async {
+    if (!_isDesktop) {
+      final granted = await PermissionService.ensureCameraPermission(context);
+      if (!granted || !mounted) return;
+    }
+    final food = await BarcodeScannerScreen.open(context);
+    if (food == null || !mounted) return;
+
+    final draft = DraftMealItem.fromFoodItem(
+      food,
+      tempId: const Uuid().v4(),
+      source: 'barcode',
+      canSaveAsCustomFood: true,
+    );
+
+    final confirmed = await ReviewItemsSheet.show(
+      context,
+      items: [draft],
+      mealType: AppDateUtils.suggestMealTypeForTime(),
+      headerBadgeText: 'Open Food Facts',
+      transcriptOrSummary:
+          'Produto identificado (${food.barcode ?? ''}). Informe a gramatura consumida.',
+    );
+
+    if (confirmed != null && mounted) {
+      if (confirmed.saveCustomFoods) {
+        await ref.read(foodRepositoryProvider).saveFood(food);
+      }
+      await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+            items: confirmed.items,
+            mealType: confirmed.mealType,
+          );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('${food.name} registrado em ${confirmed.mealType.label}!'),
+          ),
+        );
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Entry Quick Edit, Delete (with Undo), and Save Meal as Favorite
+  // ---------------------------------------------------------------------------
+  Future<void> _editExistingEntry(MealLogEntry entry) async {
+    final draft = DraftMealItem(
+      tempId: entry.id,
+      foodId: entry.foodId,
+      name: entry.foodName,
+      grams: entry.grams,
+      kcalPer100g: entry.kcalPer100g,
+      proteinPer100g: entry.proteinPer100g,
+      carbsPer100g: entry.carbsPer100g,
+      fatPer100g: entry.fatPer100g,
+      fiberPer100g: entry.fiberPer100g,
+      householdMeasureNote: entry.notes,
+      source: entry.source,
+    );
+
+    final updated = await ReviewItemsSheet.show(
+      context,
+      items: [draft],
+      mealType: entry.mealType,
+      headerBadgeText: 'Editar Porção',
+      confirmLabel: 'Salvar Alteração',
+    );
+
+    if (updated != null && updated.items.isNotEmpty && mounted) {
+      final edited = updated.items.first;
+      await ref.read(dailyLogsProvider.notifier).updateEntry(
+            entry.copyWith(
+              grams: edited.grams,
+              mealType: updated.mealType,
+            ),
+          );
+    }
+  }
+
+  Future<void> _deleteEntry(MealLogEntry entry) async {
+    await ref.read(dailyLogsProvider.notifier).deleteEntry(entry.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('${entry.foodName} removido.'),
+        action: SnackBarAction(
+          label: 'Desfazer',
+          onPressed: () {
+            ref.read(dailyLogsProvider.notifier).updateEntry(
+                  entry.copyWith(clearDeletedAt: true),
+                );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveMealAsFavorite(
+    MealType mealType,
+    List<MealLogEntry> entries,
+  ) async {
+    final ctrl = TextEditingController(text: '${mealType.label} Padrão');
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Salvar Prato Favorito'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Salva os ${entries.length} itens desta refeição para lançamento em 1 toque.',
+              style: TextStyle(
+                fontSize: 13,
+                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Nome do prato',
+                hintText: 'Ex: Almoço Cutting Frango + Arroz',
+              ),
+              onSubmitted: (v) => Navigator.of(ctx).pop(v),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: const Text('Salvar'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+
+    if (name != null && name.trim().isNotEmpty && mounted) {
+      await ref.read(savedMealsProvider.notifier).saveFromEntries(
+            name: name.trim(),
+            mealType: mealType,
+            entries: entries,
+          );
+      await AppHaptics.confirm();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Prato "${name.trim()}" salvo nos Favoritos!'),
+          ),
+        );
+      }
+    }
+  }
+
+  void _showMissingGeminiKeySnackBar() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text(
+          'Configure sua GEMINI_API_KEY nas Configurações para usar voz e visão IA.',
+        ),
+        action: SnackBarAction(
+          label: 'Configurar',
+          onPressed: () => SettingsScreen.open(context),
+        ),
+      ),
+    );
+  }
+
+  void _showErrorSnackBar(Object error) {
+    final isMissingKey =
+        error is AppException && error.type == AppErrorType.missingApiKey;
+    final text = error is AppException && error.details != null
+        ? '${error.message} ${error.details}'
+        : error.toString();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text),
+        backgroundColor: AppTheme.coral,
+        action: isMissingKey
+            ? SnackBarAction(
+                label: 'Configurar',
+                textColor: Colors.white,
+                onPressed: () => SettingsScreen.open(context),
+              )
+            : null,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final selectedDate = ref.watch(selectedDateProvider);
+    final isToday = AppDateUtils.isSameDay(selectedDate, DateTime.now());
+    final settings =
+        ref.watch(settingsProvider).value ?? UserSettings.defaults();
+    final creds =
+        ref.watch(credentialsPresenceProvider).value ??
+        const CredentialsPresence();
+    final logsAsync = ref.watch(dailyLogsProvider);
+    final totals = ref.watch(dailyTotalsProvider);
+
+    final logs = logsAsync.value ?? const <MealLogEntry>[];
+    final grouped = <MealType, List<MealLogEntry>>{
+      for (final type in MealType.values) type: [],
+    };
+    for (final entry in logs) {
+      grouped[entry.mealType]!.add(entry);
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        titleSpacing: 16,
+        title: Row(
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [AppTheme.emerald, Color(0xFF059669)],
+                ),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: const Icon(
+                Icons.bolt_rounded,
+                size: 19,
+                color: Colors.white,
+              ),
+            ),
+            const SizedBox(width: 9),
+            const Text('NutriCut'),
+          ],
+        ),
+        actions: [
+          SyncStatusBadge(
+            onOpenSettings: () => SettingsScreen.open(context),
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'Configurações',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => SettingsScreen.open(context),
+          ),
+          const SizedBox(width: 6),
+        ],
+      ),
+      body: RefreshIndicator(
+        color: AppTheme.emerald,
+        onRefresh: () async {
+          await ref.read(syncControllerProvider.notifier).syncNow(silent: true);
+          await ref.read(dailyLogsProvider.notifier).reload();
+        },
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
+          children: [
+            // Date Navigator Bar
+            _DateNavigatorRow(
+              selectedDate: selectedDate,
+              isToday: isToday,
+              onPrevious: () {
+                AppHaptics.selection();
+                ref.read(selectedDateProvider.notifier).goToPreviousDay();
+              },
+              onNext: () {
+                AppHaptics.selection();
+                ref.read(selectedDateProvider.notifier).goToNextDay();
+              },
+              onPickCalendar: _pickDate,
+              onJumpToday: () {
+                AppHaptics.selection();
+                ref.read(selectedDateProvider.notifier).goToToday();
+              },
+            ),
+            const SizedBox(height: 12),
+
+            // Setup Onboarding Banner (if unconfigured & not dismissed)
+            if (!settings.onboardingDismissed)
+              SetupOnboardingBanner(
+                hasGeminiKey: creds.hasGeminiKey,
+                hasGithubSync:
+                    settings.hasGithubRepoConfigured && creds.hasGithubPat,
+                onOpenSettings: () => SettingsScreen.open(context),
+                onDismiss: () =>
+                    ref.read(settingsProvider.notifier).dismissOnboarding(),
+              ),
+
+            // Executive Calorie Ring & Macro Progress Card
+            CalorieRingCard(totals: totals, settings: settings),
+            const SizedBox(height: 16),
+
+            // Friendly Empty Day Banner
+            if (logsAsync.hasValue && logs.isEmpty) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 14),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: scheme.surface,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: scheme.outline),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.emerald.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Icon(
+                        Icons.mic_none_rounded,
+                        color: AppTheme.emerald,
+                        size: 24,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Dia limpo — pronto para começar!',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'Toque em "Falar" para ditar sua refeição, fotografe seu prato ou busque na Tabela TACO offline.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
+            // Grouped Daily Meal Sections
+            ...MealType.values.map((mealType) {
+              final mealEntries = grouped[mealType] ?? const [];
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: MealSectionCard(
+                  mealType: mealType,
+                  entries: mealEntries,
+                  onAddToMeal: () => ManualSearchScreen.open(
+                    context,
+                    defaultMealType: mealType,
+                  ),
+                  onEditEntry: _editExistingEntry,
+                  onDeleteEntry: _deleteEntry,
+                  onSaveAsFavorite: () =>
+                      _saveMealAsFavorite(mealType, mealEntries),
+                ),
+              );
+            }),
+          ],
+        ),
+      ),
+      extendBody: true,
+      bottomNavigationBar: MultimodalBottomBar(
+        onVoiceTap: _startVoiceFlow,
+        onCameraTap: _startCameraFlow,
+        onBarcodeTap: _startBarcodeFlow,
+        onSearchTap: () => ManualSearchScreen.open(context, initialTabIndex: 0),
+        onFavoritesTap: () =>
+            ManualSearchScreen.open(context, initialTabIndex: 1),
+      ),
+    );
+  }
+}
+
+class _DateNavigatorRow extends StatelessWidget {
+  final DateTime selectedDate;
+  final bool isToday;
+  final VoidCallback onPrevious;
+  final VoidCallback onNext;
+  final VoidCallback onPickCalendar;
+  final VoidCallback onJumpToday;
+
+  const _DateNavigatorRow({
+    required this.selectedDate,
+    required this.isToday,
+    required this.onPrevious,
+    required this.onNext,
+    required this.onPickCalendar,
+    required this.onJumpToday,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        IconButton.filledTonal(
+          visualDensity: VisualDensity.compact,
+          tooltip: 'Dia anterior',
+          onPressed: onPrevious,
+          icon: const Icon(Icons.chevron_left_rounded),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: onPickCalendar,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+              child: Column(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(
+                        Icons.calendar_today_rounded,
+                        size: 13,
+                        color: AppTheme.emerald,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        AppDateUtils.friendlyDateLabel(selectedDate),
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w800,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    AppDateUtils.fullDateSubtitle(selectedDate),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (!isToday) ...[
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: onJumpToday,
+            child: const Text('Hoje'),
+          ),
+        ],
+        const SizedBox(width: 4),
+        IconButton.filledTonal(
+          visualDensity: VisualDensity.compact,
+          tooltip: 'Próximo dia',
+          onPressed: onNext,
+          icon: const Icon(Icons.chevron_right_rounded),
+        ),
+      ],
+    );
+  }
+}

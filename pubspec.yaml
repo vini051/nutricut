@@ -1,0 +1,51 @@
+name: nutricut
+description: "NutriCut — Rastreamento nutricional Local-First de alta eficiência para dietas cutting com IA multimodal (Gemini) e sincronização descentralizada via GitHub."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  material_ui: ^1.1.0
+  cupertino_icons: ^1.0.8
+
+  # State management (Clean Architecture + Riverpod 3)
+  flutter_riverpod: ^3.5.0
+
+  # Local-First persistence (SQLite mobile + desktop FFI)
+  sqflite: ^2.4.8
+  sqflite_common_ffi: ^2.4.8
+  path_provider: ^2.1.7
+  path: ^1.9.1
+
+  # Hardware-backed credentials (Android Keystore AES/RSA & iOS Keychain)
+  flutter_secure_storage: ^11.2.0
+
+  # HTTP REST APIs (Gemini, Open Food Facts, GitHub)
+  http: ^1.7.0
+  connectivity_plus: ^7.3.2
+
+  # Multimodal hardware input (Audio, Vision, Barcode, Permissions)
+  record: ^7.2.0
+  mobile_scanner: ^7.5.1
+  image_picker: ^1.2.4
+  permission_handler: ^13.1.1
+
+  # Domain utilities
+  uuid: ^4.7.0
+  intl: ^0.20.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/data/taco_base.json

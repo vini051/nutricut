@@ -1,0 +1,193 @@
+import 'package:nutricut/core/utils/text_normalizer.dart';
+
+enum FoodSource {
+  taco('taco', 'TACO'),
+  custom('custom', 'Personalizado'),
+  openFoodFacts('openfoodfacts', 'Open Food Facts'),
+  ai('ai', 'IA Gemini');
+
+  const FoodSource(this.key, this.label);
+  final String key;
+  final String label;
+
+  static FoodSource fromKey(String? value) {
+    return FoodSource.values.firstWhere(
+      (e) => e.key == value,
+      orElse: () => FoodSource.custom,
+    );
+  }
+}
+
+/// Represents a nutritional food definition normalized per 100g/100ml.
+class FoodItem {
+  final String id;
+  final String name;
+  final String? brand;
+  final String category;
+  final String? barcode;
+  final FoodSource source;
+  final double kcalPer100g;
+  final double proteinPer100g;
+  final double carbsPer100g;
+  final double fatPer100g;
+  final double fiberPer100g;
+  final double defaultServingG;
+  final String? defaultServingLabel;
+  final String? aliases;
+  final DateTime updatedAt;
+  final DateTime? deletedAt;
+
+  const FoodItem({
+    required this.id,
+    required this.name,
+    this.brand,
+    required this.category,
+    this.barcode,
+    required this.source,
+    required this.kcalPer100g,
+    required this.proteinPer100g,
+    required this.carbsPer100g,
+    required this.fatPer100g,
+    this.fiberPer100g = 0,
+    this.defaultServingG = 100,
+    this.defaultServingLabel,
+    this.aliases,
+    required this.updatedAt,
+    this.deletedAt,
+  });
+
+  bool get isDeleted => deletedAt != null;
+  bool get isCustomSyncable => source != FoodSource.taco;
+
+  String get displayName =>
+      (brand != null && brand!.trim().isNotEmpty) ? '$name ($brand)' : name;
+
+  String get normalizedSearchIndex => TextNormalizer.normalize(
+        [name, brand ?? '', category, aliases ?? '', barcode ?? ''].join(' '),
+      );
+
+  double kcalForGrams(double grams) => (kcalPer100g * grams) / 100.0;
+  double proteinForGrams(double grams) => (proteinPer100g * grams) / 100.0;
+  double carbsForGrams(double grams) => (carbsPer100g * grams) / 100.0;
+  double fatForGrams(double grams) => (fatPer100g * grams) / 100.0;
+  double fiberForGrams(double grams) => (fiberPer100g * grams) / 100.0;
+
+  FoodItem copyWith({
+    String? id,
+    String? name,
+    String? brand,
+    String? category,
+    String? barcode,
+    FoodSource? source,
+    double? kcalPer100g,
+    double? proteinPer100g,
+    double? carbsPer100g,
+    double? fatPer100g,
+    double? fiberPer100g,
+    double? defaultServingG,
+    String? defaultServingLabel,
+    String? aliases,
+    DateTime? updatedAt,
+    DateTime? deletedAt,
+    bool clearDeletedAt = false,
+  }) {
+    return FoodItem(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      brand: brand ?? this.brand,
+      category: category ?? this.category,
+      barcode: barcode ?? this.barcode,
+      source: source ?? this.source,
+      kcalPer100g: kcalPer100g ?? this.kcalPer100g,
+      proteinPer100g: proteinPer100g ?? this.proteinPer100g,
+      carbsPer100g: carbsPer100g ?? this.carbsPer100g,
+      fatPer100g: fatPer100g ?? this.fatPer100g,
+      fiberPer100g: fiberPer100g ?? this.fiberPer100g,
+      defaultServingG: defaultServingG ?? this.defaultServingG,
+      defaultServingLabel: defaultServingLabel ?? this.defaultServingLabel,
+      aliases: aliases ?? this.aliases,
+      updatedAt: updatedAt ?? this.updatedAt,
+      deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+    );
+  }
+
+  Map<String, dynamic> toDbMap() => {
+        'id': id,
+        'name': name,
+        'brand': brand,
+        'category': category,
+        'barcode': barcode,
+        'source': source.key,
+        'kcal_100g': kcalPer100g,
+        'protein_100g': proteinPer100g,
+        'carbs_100g': carbsPer100g,
+        'fat_100g': fatPer100g,
+        'fiber_100g': fiberPer100g,
+        'default_serving_g': defaultServingG,
+        'default_serving_label': defaultServingLabel,
+        'aliases': aliases,
+        'normalized_search': normalizedSearchIndex,
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+        'deleted_at': deletedAt?.toUtc().toIso8601String(),
+      };
+
+  factory FoodItem.fromDbMap(Map<String, dynamic> map) => FoodItem(
+        id: map['id'] as String,
+        name: map['name'] as String,
+        brand: map['brand'] as String?,
+        category: (map['category'] as String?) ?? 'Outros',
+        barcode: map['barcode'] as String?,
+        source: FoodSource.fromKey(map['source'] as String?),
+        kcalPer100g: (map['kcal_100g'] as num).toDouble(),
+        proteinPer100g: (map['protein_100g'] as num).toDouble(),
+        carbsPer100g: (map['carbs_100g'] as num).toDouble(),
+        fatPer100g: (map['fat_100g'] as num).toDouble(),
+        fiberPer100g: ((map['fiber_100g'] as num?) ?? 0).toDouble(),
+        defaultServingG: ((map['default_serving_g'] as num?) ?? 100).toDouble(),
+        defaultServingLabel: map['default_serving_label'] as String?,
+        aliases: map['aliases'] as String?,
+        updatedAt: DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        deletedAt: map['deleted_at'] != null
+            ? DateTime.tryParse(map['deleted_at'] as String)
+            : null,
+      );
+
+  Map<String, dynamic> toSyncJson() => {
+        'id': id,
+        'name': name,
+        'brand': brand,
+        'category': category,
+        'barcode': barcode,
+        'source': source.key,
+        'kcal_100g': kcalPer100g,
+        'protein_100g': proteinPer100g,
+        'carbs_100g': carbsPer100g,
+        'fat_100g': fatPer100g,
+        'fiber_100g': fiberPer100g,
+        'default_serving_g': defaultServingG,
+        'default_serving_label': defaultServingLabel,
+        'aliases': aliases,
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+        'deleted_at': deletedAt?.toUtc().toIso8601String(),
+      };
+
+  factory FoodItem.fromSyncJson(Map<String, dynamic> json) =>
+      FoodItem.fromDbMap(json);
+
+  factory FoodItem.fromTacoAssetJson(Map<String, dynamic> json) => FoodItem(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        category: (json['category'] as String?) ?? 'TACO',
+        source: FoodSource.taco,
+        kcalPer100g: (json['kcal'] as num).toDouble(),
+        proteinPer100g: (json['protein'] as num).toDouble(),
+        carbsPer100g: (json['carbs'] as num).toDouble(),
+        fatPer100g: (json['fat'] as num).toDouble(),
+        fiberPer100g: ((json['fiber'] as num?) ?? 0).toDouble(),
+        defaultServingG: ((json['default_serving_g'] as num?) ?? 100).toDouble(),
+        defaultServingLabel: json['default_serving_label'] as String?,
+        aliases: json['aliases'] as String?,
+        updatedAt: DateTime.utc(2026, 1, 1),
+      );
+}

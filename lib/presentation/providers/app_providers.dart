@@ -1,0 +1,579 @@
+import 'dart:async';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:uuid/uuid.dart';
+import 'package:nutricut/core/errors/app_exception.dart';
+import 'package:nutricut/core/utils/date_utils.dart';
+import 'package:nutricut/data/local/app_database.dart';
+import 'package:nutricut/data/local/secure_storage_service.dart';
+import 'package:nutricut/data/remote/gemini_service.dart';
+import 'package:nutricut/data/remote/github_sync_service.dart';
+import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/data/repositories/food_repository_impl.dart';
+import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
+import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
+import 'package:nutricut/data/repositories/settings_repository_impl.dart';
+import 'package:nutricut/domain/entities/ai_parse_result.dart';
+import 'package:nutricut/domain/entities/food_item.dart';
+import 'package:nutricut/domain/entities/meal_log_entry.dart';
+import 'package:nutricut/domain/entities/meal_type.dart';
+import 'package:nutricut/domain/entities/saved_meal.dart';
+import 'package:nutricut/domain/entities/sync_status.dart';
+import 'package:nutricut/domain/entities/user_settings.dart';
+import 'package:nutricut/domain/repositories/food_repository.dart';
+import 'package:nutricut/domain/repositories/meal_log_repository.dart';
+import 'package:nutricut/domain/repositories/saved_meal_repository.dart';
+
+// -----------------------------------------------------------------------------
+// Infrastructure & Service Providers
+// -----------------------------------------------------------------------------
+
+final appDatabaseProvider = Provider<AppDatabase>((ref) {
+  final db = AppDatabase();
+  ref.onDispose(db.close);
+  return db;
+});
+
+final secureStorageProvider = Provider<SecureStorageService>(
+  (ref) => SecureStorageService(),
+);
+
+final foodRepositoryProvider = Provider<FoodRepository>(
+  (ref) => FoodRepositoryImpl(ref.watch(appDatabaseProvider)),
+);
+
+final mealLogRepositoryProvider = Provider<MealLogRepository>(
+  (ref) => MealLogRepositoryImpl(ref.watch(appDatabaseProvider)),
+);
+
+final savedMealRepositoryProvider = Provider<SavedMealRepository>(
+  (ref) => SavedMealRepositoryImpl(ref.watch(appDatabaseProvider)),
+);
+
+final settingsRepositoryProvider = Provider<SettingsRepositoryImpl>(
+  (ref) => SettingsRepositoryImpl(ref.watch(appDatabaseProvider)),
+);
+
+final geminiServiceProvider = Provider<GeminiService>(
+  (ref) => GeminiService(secureStorage: ref.watch(secureStorageProvider)),
+);
+
+final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(
+  (ref) => OpenFoodFactsService(),
+);
+
+final githubSyncServiceProvider = Provider<GitHubSyncService>(
+  (ref) => GitHubSyncService(
+    appDb: ref.watch(appDatabaseProvider),
+    secureStorage: ref.watch(secureStorageProvider),
+    mealLogRepo: ref.watch(mealLogRepositoryProvider),
+    foodRepo: ref.watch(foodRepositoryProvider),
+    savedMealRepo: ref.watch(savedMealRepositoryProvider),
+    settingsRepo: ref.watch(settingsRepositoryProvider),
+  ),
+);
+
+// -----------------------------------------------------------------------------
+// Credentials Presence Snapshot (Never exposes raw keys into widgets directly)
+// -----------------------------------------------------------------------------
+
+class CredentialsPresence {
+  final bool hasGeminiKey;
+  final bool hasGithubPat;
+
+  const CredentialsPresence({
+    this.hasGeminiKey = false,
+    this.hasGithubPat = false,
+  });
+}
+
+class CredentialsPresenceNotifier extends AsyncNotifier<CredentialsPresence> {
+  @override
+  Future<CredentialsPresence> build() async {
+    final storage = ref.watch(secureStorageProvider);
+    final hasGemini = await storage.hasGeminiApiKey();
+    final hasGithub = await storage.hasGithubPat();
+    return CredentialsPresence(
+      hasGeminiKey: hasGemini,
+      hasGithubPat: hasGithub,
+    );
+  }
+
+  Future<void> refresh() async {
+    ref.invalidateSelf();
+  }
+}
+
+final credentialsPresenceProvider =
+    AsyncNotifierProvider<CredentialsPresenceNotifier, CredentialsPresence>(
+      CredentialsPresenceNotifier.new,
+    );
+
+// -----------------------------------------------------------------------------
+// Selected Date Provider
+// -----------------------------------------------------------------------------
+
+class SelectedDateNotifier extends Notifier<DateTime> {
+  @override
+  DateTime build() => AppDateUtils.dateOnly(DateTime.now());
+
+  void setDate(DateTime date) {
+    state = AppDateUtils.dateOnly(date);
+  }
+
+  void goToPreviousDay() {
+    state = state.subtract(const Duration(days: 1));
+  }
+
+  void goToNextDay() {
+    state = state.add(const Duration(days: 1));
+  }
+
+  void goToToday() {
+    state = AppDateUtils.dateOnly(DateTime.now());
+  }
+}
+
+final selectedDateProvider = NotifierProvider<SelectedDateNotifier, DateTime>(
+  SelectedDateNotifier.new,
+);
+
+// -----------------------------------------------------------------------------
+// Settings Provider
+// -----------------------------------------------------------------------------
+
+class SettingsNotifier extends AsyncNotifier<UserSettings> {
+  @override
+  Future<UserSettings> build() async {
+    return ref.watch(settingsRepositoryProvider).loadSettings();
+  }
+
+  Future<void> updateSettings(
+    UserSettings updated, {
+    bool triggerSync = true,
+  }) async {
+    final withTimestamp = updated.copyWith(updatedAt: DateTime.now().toUtc());
+    await ref.read(settingsRepositoryProvider).saveSettings(withTimestamp);
+    state = AsyncData(withTimestamp);
+    if (triggerSync) {
+      unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+    }
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    final current = state.value ?? UserSettings.defaults();
+    await updateSettings(current.copyWith(themeMode: mode), triggerSync: false);
+  }
+
+  Future<void> dismissOnboarding() async {
+    final current = state.value ?? UserSettings.defaults();
+    await updateSettings(
+      current.copyWith(onboardingDismissed: true),
+      triggerSync: false,
+    );
+  }
+
+  Future<void> reload() async {
+    final loaded = await ref.read(settingsRepositoryProvider).loadSettings();
+    state = AsyncData(loaded);
+  }
+}
+
+final settingsProvider =
+    AsyncNotifierProvider<SettingsNotifier, UserSettings>(SettingsNotifier.new);
+
+// -----------------------------------------------------------------------------
+// Daily Meal Logs Provider
+// -----------------------------------------------------------------------------
+
+class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
+  static const _uuid = Uuid();
+
+  @override
+  Future<List<MealLogEntry>> build() async {
+    final selectedDate = ref.watch(selectedDateProvider);
+    final isoDate = AppDateUtils.toIsoDate(selectedDate);
+    return ref.watch(mealLogRepositoryProvider).getLogsForDate(isoDate);
+  }
+
+  Future<void> confirmDraftItems({
+    required List<DraftMealItem> items,
+    required MealType mealType,
+    DateTime? targetDate,
+    bool saveNewCustomFoods = false,
+  }) async {
+    if (items.isEmpty) return;
+    final DateTime date = targetDate ?? ref.read(selectedDateProvider);
+    final isoDate = AppDateUtils.toIsoDate(date);
+    final now = DateTime.now().toUtc();
+
+    final entries = <MealLogEntry>[];
+    final foodRepo = ref.read(foodRepositoryProvider);
+
+    for (final draft in items) {
+      String? foodId = draft.foodId;
+      if (saveNewCustomFoods && draft.canSaveAsCustomFood && foodId == null) {
+        final newFood = FoodItem(
+          id: 'custom_${_uuid.v4()}',
+          name: draft.name,
+          brand: draft.brand,
+          category: 'Meus Alimentos',
+          barcode: draft.barcode,
+          source: draft.source == 'barcode'
+              ? FoodSource.openFoodFacts
+              : FoodSource.custom,
+          kcalPer100g: draft.kcalPer100g,
+          proteinPer100g: draft.proteinPer100g,
+          carbsPer100g: draft.carbsPer100g,
+          fatPer100g: draft.fatPer100g,
+          fiberPer100g: draft.fiberPer100g,
+          defaultServingG: draft.grams,
+          defaultServingLabel: draft.householdMeasureNote,
+          updatedAt: now,
+        );
+        await foodRepo.saveFood(newFood);
+        foodId = newFood.id;
+      }
+
+      entries.add(
+        MealLogEntry(
+          id: _uuid.v4(),
+          date: isoDate,
+          mealType: mealType,
+          foodId: foodId,
+          foodName: draft.name,
+          grams: draft.grams,
+          kcalPer100g: draft.kcalPer100g,
+          proteinPer100g: draft.proteinPer100g,
+          carbsPer100g: draft.carbsPer100g,
+          fatPer100g: draft.fatPer100g,
+          fiberPer100g: draft.fiberPer100g,
+          source: draft.source,
+          notes: draft.householdMeasureNote,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+    }
+
+    await ref.read(mealLogRepositoryProvider).saveEntries(entries);
+    await reload();
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  Future<void> updateEntry(MealLogEntry entry) async {
+    await ref.read(mealLogRepositoryProvider).updateEntry(entry);
+    await reload();
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  Future<void> deleteEntry(String id) async {
+    await ref.read(mealLogRepositoryProvider).softDeleteEntry(id);
+    await reload();
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  Future<void> logSavedMeal(SavedMeal meal, {MealType? overrideMealType}) async {
+    final drafts = meal.items
+        .map(
+          (item) => DraftMealItem(
+            tempId: _uuid.v4(),
+            foodId: item.foodId,
+            name: item.foodName,
+            grams: item.grams,
+            kcalPer100g: item.kcalPer100g,
+            proteinPer100g: item.proteinPer100g,
+            carbsPer100g: item.carbsPer100g,
+            fatPer100g: item.fatPer100g,
+            fiberPer100g: item.fiberPer100g,
+            source: 'favorite',
+          ),
+        )
+        .toList();
+
+    await confirmDraftItems(
+      items: drafts,
+      mealType: overrideMealType ?? meal.defaultMealType,
+    );
+  }
+
+  Future<void> reload() async {
+    final isoDate = AppDateUtils.toIsoDate(ref.read(selectedDateProvider));
+    final fresh =
+        await ref.read(mealLogRepositoryProvider).getLogsForDate(isoDate);
+    state = AsyncData(fresh);
+  }
+}
+
+final dailyLogsProvider =
+    AsyncNotifierProvider<DailyLogsNotifier, List<MealLogEntry>>(
+      DailyLogsNotifier.new,
+    );
+
+/// Computed daily macro totals from `dailyLogsProvider`.
+final dailyTotalsProvider = Provider<MacroTotals>((ref) {
+  final logs = ref.watch(dailyLogsProvider).value ?? const [];
+  return MacroTotals.fromEntries(logs);
+});
+
+// -----------------------------------------------------------------------------
+// Saved Favorite Meals Provider
+// -----------------------------------------------------------------------------
+
+class SavedMealsNotifier extends AsyncNotifier<List<SavedMeal>> {
+  static const _uuid = Uuid();
+
+  @override
+  Future<List<SavedMeal>> build() async {
+    return ref.watch(savedMealRepositoryProvider).getSavedMeals();
+  }
+
+  Future<void> saveFromEntries({
+    required String name,
+    required MealType mealType,
+    required List<MealLogEntry> entries,
+  }) async {
+    final meal = SavedMeal(
+      id: _uuid.v4(),
+      name: name.trim(),
+      defaultMealType: mealType,
+      items: entries
+          .map(
+            (e) => SavedMealItem(
+              foodId: e.foodId,
+              foodName: e.foodName,
+              grams: e.grams,
+              kcalPer100g: e.kcalPer100g,
+              proteinPer100g: e.proteinPer100g,
+              carbsPer100g: e.carbsPer100g,
+              fatPer100g: e.fatPer100g,
+              fiberPer100g: e.fiberPer100g,
+            ),
+          )
+          .toList(),
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await ref.read(savedMealRepositoryProvider).saveSavedMeal(meal);
+    await reload();
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  Future<void> deleteSavedMeal(String id) async {
+    await ref.read(savedMealRepositoryProvider).softDeleteSavedMeal(id);
+    await reload();
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  Future<void> reload() async {
+    final fresh = await ref.read(savedMealRepositoryProvider).getSavedMeals();
+    state = AsyncData(fresh);
+  }
+}
+
+final savedMealsProvider =
+    AsyncNotifierProvider<SavedMealsNotifier, List<SavedMeal>>(
+      SavedMealsNotifier.new,
+    );
+
+// -----------------------------------------------------------------------------
+// GitHub Sync Orchestrator Provider (Startup Pull + Background Retry Queue)
+// -----------------------------------------------------------------------------
+
+class SyncController extends Notifier<SyncStatusState> {
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  bool _inFlight = false;
+
+  @override
+  SyncStatusState build() {
+    _init();
+    ref.onDispose(() {
+      _connectivitySub?.cancel();
+    });
+    return const SyncStatusState(status: SyncStatusType.unconfigured);
+  }
+
+  Future<void> _init() async {
+    final service = ref.read(githubSyncServiceProvider);
+    final configured = await service.isConfigured();
+    final db = ref.read(appDatabaseProvider);
+    final dirty = await db.getDirtyPaths();
+    final lastSync = await db.getLatestSyncTimestamp();
+
+    if (!configured) {
+      state = SyncStatusState(
+        status: SyncStatusType.unconfigured,
+        pendingCount: dirty.length,
+        lastSyncedAt: lastSync,
+      );
+      return;
+    }
+
+    // Listen for connectivity recovery to flush queued offline mutations
+    try {
+      _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+        final online = results.any((r) => r != ConnectivityResult.none);
+        if (online && state.pendingCount > 0 && !_inFlight) {
+          unawaited(syncNow(silent: true));
+        }
+      });
+    } catch (_) {}
+
+    state = SyncStatusState(
+      status: dirty.isNotEmpty
+          ? SyncStatusType.pendingOffline
+          : SyncStatusType.synced,
+      pendingCount: dirty.length,
+      lastSyncedAt: lastSync,
+    );
+
+    // Startup smart pull/merge if online
+    unawaited(syncNow(silent: true));
+  }
+
+  /// Called after any local mutation: pushes in background if online, or keeps
+  /// queued in SQLite `sync_metadata` for automatic retry when signal returns.
+  Future<void> triggerBackgroundPush() async {
+    final service = ref.read(githubSyncServiceProvider);
+    final configured = await service.isConfigured();
+    final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+
+    if (!configured) {
+      state = state.copyWith(
+        status: SyncStatusType.unconfigured,
+        pendingCount: dirty.length,
+      );
+      return;
+    }
+
+    final online = await service.hasNetworkConnectivity();
+    if (!online) {
+      state = state.copyWith(
+        status: SyncStatusType.pendingOffline,
+        pendingCount: dirty.length,
+        message: 'Alterações salvas localmente. Sincronizará ao reconectar.',
+      );
+      return;
+    }
+
+    await syncNow(silent: true);
+  }
+
+  /// Manual or automatic bidirectional GitHub sync.
+  Future<SyncReport?> syncNow({bool silent = false}) async {
+    if (_inFlight) return null;
+    final service = ref.read(githubSyncServiceProvider);
+    final configured = await service.isConfigured();
+    if (!configured) {
+      state = const SyncStatusState(
+        status: SyncStatusType.unconfigured,
+        message: 'Configure o repositório GitHub nas Configurações.',
+      );
+      return null;
+    }
+
+    final online = await service.hasNetworkConnectivity();
+    final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+    if (!online) {
+      state = state.copyWith(
+        status: SyncStatusType.pendingOffline,
+        pendingCount: dirty.length,
+        message: 'Sem conexão com a internet.',
+      );
+      return null;
+    }
+
+    _inFlight = true;
+    state = state.copyWith(
+      status: SyncStatusType.syncing,
+      clearMessage: true,
+    );
+
+    try {
+      final activeYm = AppDateUtils.toYearMonth(ref.read(selectedDateProvider));
+      final report = await service.syncAll(activeYearMonth: activeYm);
+      final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+
+      // Reload UI providers if remote updates were merged locally
+      if (report.pulledFiles > 0) {
+        await ref.read(settingsProvider.notifier).reload();
+        await ref.read(dailyLogsProvider.notifier).reload();
+        await ref.read(savedMealsProvider.notifier).reload();
+      }
+
+      state = SyncStatusState(
+        status: remainingDirty.isEmpty
+            ? SyncStatusType.synced
+            : SyncStatusType.pendingOffline,
+        lastSyncedAt: DateTime.now(),
+        pendingCount: remainingDirty.length,
+        message: report.summary,
+      );
+      return report;
+    } on AppException catch (e) {
+      final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+      final isOfflineErr = e.type == AppErrorType.network;
+      state = state.copyWith(
+        status:
+            isOfflineErr ? SyncStatusType.pendingOffline : SyncStatusType.error,
+        pendingCount: remainingDirty.length,
+        message: e.message,
+      );
+      if (!silent) rethrow;
+      return null;
+    } catch (e) {
+      final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+      state = state.copyWith(
+        status: SyncStatusType.error,
+        pendingCount: remainingDirty.length,
+        message: 'Falha ao sincronizar: $e',
+      );
+      if (!silent) rethrow;
+      return null;
+    } finally {
+      _inFlight = false;
+    }
+  }
+
+  /// Triggered from Settings -> "Testar e Sincronizar Agora".
+  Future<SyncReport> testAndSyncNow({
+    required String owner,
+    required String repo,
+    required String branch,
+    String? patOverride,
+  }) async {
+    _inFlight = true;
+    state = state.copyWith(status: SyncStatusType.syncing, clearMessage: true);
+    try {
+      final report = await ref.read(githubSyncServiceProvider).testAndSyncNow(
+            ownerOverride: owner,
+            repoOverride: repo,
+            branchOverride: branch,
+            patOverride: patOverride,
+          );
+      await ref.read(settingsProvider.notifier).reload();
+      await ref.read(dailyLogsProvider.notifier).reload();
+      await ref.read(savedMealsProvider.notifier).reload();
+      state = SyncStatusState(
+        status: SyncStatusType.synced,
+        lastSyncedAt: DateTime.now(),
+        pendingCount: 0,
+        message: report.summary,
+      );
+      return report;
+    } catch (e) {
+      final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+      state = state.copyWith(
+        status: SyncStatusType.error,
+        pendingCount: dirty.length,
+        message: e.toString(),
+      );
+      rethrow;
+    } finally {
+      _inFlight = false;
+    }
+  }
+}
+
+final syncControllerProvider =
+    NotifierProvider<SyncController, SyncStatusState>(SyncController.new);
