@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/data/remote/gemini_debug_log.dart';
 
 /// Discreet local debug inspector showing the last 10 Gemini REST API calls
@@ -366,11 +367,9 @@ class _CodeBlock extends StatelessWidget {
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: content));
                 if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Copiado para a área de transferência'),
-                      duration: Duration(seconds: 1),
-                    ),
+                  AppSnackBar.show(
+                    context,
+                    'Copiado para a área de transferência',
                   );
                 }
               },

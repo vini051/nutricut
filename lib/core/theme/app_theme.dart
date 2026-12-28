@@ -204,7 +204,23 @@ class AppTheme {
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        elevation: 6,
+        backgroundColor: isDark
+            ? const Color(0xFF232730)
+            : const Color(0xFF1E293B),
+        contentTextStyle: TextStyle(
+          color: isDark ? darkTextPrimary : const Color(0xFFF8FAFC),
+          fontSize: 13.5,
+          fontWeight: FontWeight.w500,
+        ),
+        actionTextColor: emerald,
+        disabledActionTextColor: darkTextSecondary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: isDark
+              ? const BorderSide(color: Color(0xFF323846), width: 1)
+              : BorderSide.none,
+        ),
       ),
     );
   }

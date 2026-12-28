@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
@@ -119,13 +120,9 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
             saveNewCustomFoods: confirmed.saveCustomFoods,
           );
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '${food.name} registrado em ${confirmed.mealType.label}!',
-            ),
-            duration: const Duration(seconds: 2),
-          ),
+        AppSnackBar.show(
+          context,
+          '${food.name} registrado em ${confirmed.mealType.label}!',
         );
         Navigator.of(context).pop();
       }
@@ -172,29 +169,26 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
               mealType: confirmed.mealType,
               saveNewCustomFoods: confirmed.saveCustomFoods,
             );
-        if (mounted) Navigator.of(context).pop();
+        if (mounted) {
+          AppSnackBar.show(
+            context,
+            '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
+          );
+          Navigator.of(context).pop();
+        }
       }
     } on AppException catch (e) {
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              e.details != null ? '${e.message} ${e.details}' : e.message,
-            ),
-            backgroundColor: AppTheme.coral,
-          ),
+        AppSnackBar.showError(
+          context,
+          e.details != null ? '${e.message} ${e.details}' : e.message,
         );
       }
     } catch (e) {
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro na estimativa IA: $e'),
-            backgroundColor: AppTheme.coral,
-          ),
-        );
+        AppSnackBar.showError(context, 'Erro na estimativa IA: $e');
       }
     }
   }
@@ -210,9 +204,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     if (res.logImmediately && mounted) {
       await _selectFood(res.food);
     } else if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${res.food.name} salvo na base local!')),
-      );
+      AppSnackBar.show(context, '${res.food.name} salvo na base local!');
     }
   }
 
@@ -223,12 +215,9 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
         .read(dailyLogsProvider.notifier)
         .logSavedMeal(meal, overrideMealType: targetMeal);
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '"${meal.name}" adicionado em ${targetMeal.label} (${meal.totalKcal.round()} kcal)',
-          ),
-        ),
+      AppSnackBar.show(
+        context,
+        '"${meal.name}" adicionado em ${targetMeal.label} (${meal.totalKcal.round()} kcal)',
       );
       Navigator.of(context).pop();
     }

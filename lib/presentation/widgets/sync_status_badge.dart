@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
@@ -60,21 +61,11 @@ class SyncStatusBadge extends ConsumerWidget {
             final report =
                 await ref.read(syncControllerProvider.notifier).syncNow();
             if (context.mounted && report != null) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(report.summary),
-                  duration: const Duration(seconds: 2),
-                ),
-              );
+              AppSnackBar.show(context, report.summary);
             }
           } catch (e) {
             if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(e.toString()),
-                  backgroundColor: AppTheme.coral,
-                ),
-              );
+              AppSnackBar.showError(context, e.toString());
             }
           }
         },

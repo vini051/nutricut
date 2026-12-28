@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/widgets/ai_debug_logs_sheet.dart';
@@ -139,11 +140,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     bool triggerBackgroundSync = true,
   }) async {
     if (_macroSum != 100) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('A soma dos macronutrientes deve ser exatamente 100%.'),
-          backgroundColor: AppTheme.coral,
-        ),
+      AppSnackBar.showError(
+        context,
+        'A soma dos macronutrientes deve ser exatamente 100%.',
       );
       return false;
     }
@@ -188,9 +187,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       await AppHaptics.confirm();
 
       if (mounted && showFeedback) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Configurações salvas')),
-        );
+        AppSnackBar.show(context, 'Configurações salvas');
       }
       return true;
     } finally {
@@ -201,11 +198,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _testGeminiConnection() async {
     final key = _geminiKeyCtrl.text.trim();
     if (key.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Informe sua GEMINI_API_KEY primeiro.'),
-          backgroundColor: AppTheme.amber,
-        ),
+      AppSnackBar.showWarning(
+        context,
+        'Informe sua GEMINI_API_KEY primeiro.',
       );
       return;
     }
@@ -219,15 +214,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           );
       await AppHaptics.confirm();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(msg), backgroundColor: AppTheme.emeraldDark),
-        );
+        AppSnackBar.showSuccess(context, msg);
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.toString()), backgroundColor: AppTheme.coral),
-        );
+        AppSnackBar.showError(context, e.toString());
       }
     } finally {
       if (mounted) setState(() => _testingGemini = false);
@@ -254,18 +245,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               );
       await AppHaptics.confirm();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('GitHub OK! ${report.summary}'),
-            backgroundColor: AppTheme.emeraldDark,
-          ),
-        );
+        AppSnackBar.showSuccess(context, 'GitHub OK! ${report.summary}');
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.toString()), backgroundColor: AppTheme.coral),
-        );
+        AppSnackBar.showError(context, e.toString());
       }
     } finally {
       if (mounted) setState(() => _testingGithub = false);

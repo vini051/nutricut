@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/core/utils/permission_service.dart';
@@ -117,12 +118,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               saveNewCustomFoods: confirmed.saveCustomFoods,
             );
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
-              ),
-            ),
+          AppSnackBar.show(
+            context,
+            '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
           );
         }
       }
@@ -357,12 +355,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   );
             }
           } else if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  '${savedResult.food.name} cadastrado na sua base local!',
-                ),
-              ),
+            AppSnackBar.show(
+              context,
+              '${savedResult.food.name} cadastrado na sua base local!',
             );
           }
         }
@@ -390,12 +385,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 saveNewCustomFoods: confirmed.saveCustomFoods,
               );
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  'Refeição registrada em ${confirmed.mealType.label}!',
-                ),
-              ),
+            AppSnackBar.show(
+              context,
+              'Refeição registrada em ${confirmed.mealType.label}!',
             );
           }
         }
@@ -444,10 +436,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             mealType: confirmed.mealType,
           );
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('${food.name} registrado em ${confirmed.mealType.label}!'),
-          ),
+        AppSnackBar.show(
+          context,
+          '${food.name} registrado em ${confirmed.mealType.label}!',
         );
       }
     }
@@ -497,6 +488,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             mealType: updated.mealType,
           ),
         );
+    if (mounted) {
+      AppSnackBar.show(context, 'Porção atualizada');
+    }
   }
 
   Future<void> _showEntryContextMenu(MealLogEntry entry) async {
@@ -586,18 +580,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _deleteEntry(MealLogEntry entry) async {
     await ref.read(dailyLogsProvider.notifier).deleteEntry(entry.id);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('Item removido'),
-        action: SnackBarAction(
-          label: 'Desfazer',
-          onPressed: () {
-            ref.read(dailyLogsProvider.notifier).updateEntry(
-                  entry.copyWith(clearDeletedAt: true),
-                );
-          },
-        ),
+    AppSnackBar.show(
+      context,
+      'Item removido',
+      action: SnackBarAction(
+        label: 'Desfazer',
+        onPressed: () {
+          ref.read(dailyLogsProvider.notifier).updateEntry(
+                entry.copyWith(clearDeletedAt: true),
+              );
+        },
       ),
     );
   }
@@ -656,25 +648,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           );
       await AppHaptics.confirm();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Prato "${name.trim()}" salvo nos Favoritos!'),
-          ),
+        AppSnackBar.show(
+          context,
+          'Prato "${name.trim()}" salvo nos Favoritos!',
         );
       }
     }
   }
 
   void _showMissingGeminiKeySnackBar() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text(
-          'Configure sua GEMINI_API_KEY nas Configurações para usar voz e visão IA.',
-        ),
-        action: SnackBarAction(
-          label: 'Configurar',
-          onPressed: () => SettingsScreen.open(context),
-        ),
+    AppSnackBar.show(
+      context,
+      'Configure sua GEMINI_API_KEY nas Configurações para usar voz e visão IA.',
+      action: SnackBarAction(
+        label: 'Configurar',
+        onPressed: () => SettingsScreen.open(context),
       ),
     );
   }
@@ -685,18 +673,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final text = error is AppException && error.details != null
         ? '${error.message} ${error.details}'
         : error.toString();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(text),
-        backgroundColor: AppTheme.coral,
-        action: isMissingKey
-            ? SnackBarAction(
-                label: 'Configurar',
-                textColor: Colors.white,
-                onPressed: () => SettingsScreen.open(context),
-              )
-            : null,
-      ),
+    AppSnackBar.showError(
+      context,
+      text,
+      action: isMissingKey
+          ? SnackBarAction(
+              label: 'Configurar',
+              textColor: Colors.white,
+              onPressed: () => SettingsScreen.open(context),
+            )
+          : null,
     );
   }
 

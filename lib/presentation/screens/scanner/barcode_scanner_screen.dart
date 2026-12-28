@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
@@ -90,14 +91,9 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
         _isLookingUp = false;
         _lastScannedCode = null;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            e.details != null ? '${e.message} ${e.details}' : e.message,
-          ),
-          backgroundColor: AppTheme.amber,
-          duration: const Duration(seconds: 4),
-        ),
+      AppSnackBar.showWarning(
+        context,
+        e.details != null ? '${e.message} ${e.details}' : e.message,
       );
     } catch (e) {
       if (!mounted) return;
@@ -105,12 +101,7 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
         _isLookingUp = false;
         _lastScannedCode = null;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao buscar código $cleaned: $e'),
-          backgroundColor: AppTheme.coral,
-        ),
-      );
+      AppSnackBar.showError(context, 'Erro ao buscar código $cleaned: $e');
     }
   }
 
