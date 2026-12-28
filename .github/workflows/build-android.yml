@@ -7,6 +7,8 @@ on:
 
 jobs:
   build:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,3 +30,14 @@ jobs:
         with:
           name: nutricut-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Prepare versioned APK for GitHub Release
+        if: github.ref == 'refs/heads/main'
+        run: cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/NutriCut-v1.0.${{ github.run_number }}.apk"
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: NutriCut v1.0.${{ github.run_number }}
+          generate_release_notes: true
+          files: build/app/outputs/flutter-apk/NutriCut-v1.0.${{ github.run_number }}.apk
