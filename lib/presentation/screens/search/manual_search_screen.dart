@@ -223,14 +223,25 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     } on AppException catch (e) {
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        setState(() {
-          _failedAiQuery = text;
-          _failedAiError = e.message;
-        });
-        AppSnackBar.showError(
-          context,
-          e.details != null ? '${e.message} ${e.details}' : e.message,
-        );
+        if (e.type == AppErrorType.validation) {
+          setState(() {
+            _failedAiQuery = null;
+            _failedAiError = null;
+          });
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          setState(() {
+            _failedAiQuery = text;
+            _failedAiError = e.message;
+          });
+          AppSnackBar.showError(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
