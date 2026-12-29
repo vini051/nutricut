@@ -468,12 +468,56 @@ class FoodRepositoryImpl implements FoodRepository {
   @override
   Future<void> saveFood(FoodItem item) async {
     final db = await _appDb.database;
+    final cleanBarcode = item.barcode?.trim();
+    final hasBarcode = cleanBarcode != null && cleanBarcode.isNotEmpty;
+
+    var effective = hasBarcode
+        ? item.copyWith(barcode: cleanBarcode)
+        : item.copyWith(clearBarcode: true);
+
+    if (effective.isCustomSyncable && hasBarcode) {
+      final byBarcode = await db.query(
+        'foods',
+        where: "barcode = ? AND deleted_at IS NULL AND source != 'taco'",
+        whereArgs: [cleanBarcode],
+        limit: 1,
+      );
+      if (byBarcode.isNotEmpty) {
+        final existing = FoodItem.fromDbMap(byBarcode.first);
+        effective = effective.copyWith(
+          id: existing.id,
+          barcode: cleanBarcode,
+          updatedAt: effective.updatedAt.toUtc(),
+          clearDeletedAt: true,
+          syncedAt: existing.syncedAt ?? effective.syncedAt,
+        );
+      }
+    }
+
+    if (effective.syncedAt == null) {
+      final byId = await db.query(
+        'foods',
+        columns: ['synced_at'],
+        where: 'id = ?',
+        whereArgs: [effective.id],
+        limit: 1,
+      );
+      if (byId.isNotEmpty && byId.first['synced_at'] != null) {
+        final existingSyncedAt = DateTime.tryParse(
+          byId.first['synced_at'] as String,
+        );
+        if (existingSyncedAt != null) {
+          effective = effective.copyWith(syncedAt: existingSyncedAt);
+        }
+      }
+    }
+
     await db.insert(
       'foods',
-      item.toDbMap(),
+      effective.toDbMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
-    if (item.isCustomSyncable) {
+    if (effective.isCustomSyncable) {
       await _appDb.markPathDirty(AppConstants.githubCustomFoodsPath);
     }
   }
@@ -481,6 +525,23 @@ class FoodRepositoryImpl implements FoodRepository {
   @override
   Future<void> softDeleteFood(String id) async {
     final db = await _appDb.database;
+    final existing = await db.query(
+      'foods',
+      columns: ['id', 'synced_at'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (existing.isEmpty) return;
+
+    final syncedAtRaw = existing.first['synced_at'] as String?;
+    final wasSynced = syncedAtRaw != null && syncedAtRaw.trim().isNotEmpty;
+    if (!wasSynced) {
+      // Never synced to GitHub: hard DELETE locally (zero tombstone generated).
+      await db.delete('foods', where: 'id = ?', whereArgs: [id]);
+      return;
+    }
+
     final now = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'foods',
@@ -503,6 +564,38 @@ class FoodRepositoryImpl implements FoodRepository {
           item.toDbMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    final iso = syncedAt.toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.update(
+          'foods',
+          {'synced_at': iso},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> hardDeleteByIds(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete('foods', where: 'id = ?', whereArgs: [id]);
       }
       await batch.commit(noResult: true);
     });

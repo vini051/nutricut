@@ -230,6 +230,7 @@ void main() {
       fatPer100g: 0.4,
       createdAt: now,
       updatedAt: now,
+      syncedAt: now,
     );
     await logRepo.saveEntries([entry]);
 
@@ -263,7 +264,7 @@ void main() {
     expect(dirtyPaths, contains(AppConstants.githubCustomFoodsPath));
     expect(dirtyPaths, contains('logs/2026-12.json'));
 
-    // Soft-delete hides entry from daily view while preserving tombstone for sync
+    // Soft-delete on previously synced entry hides from daily view while preserving tombstone
     await logRepo.softDeleteEntry(entry.id);
     expect(await logRepo.getLogsForDate('2026-12-28'), isEmpty);
     final allMonthWithTombstones =
@@ -381,4 +382,266 @@ void main() {
       expect(logIndexes, contains('idx_meal_logs_food_recent'));
     },
   );
+
+  group('Prompt Cirúrgico — Barcode upsert, deletion hygiene & v3->v4 synced_at migration', () {
+    test(
+      'saving twice to custom_foods with the same barcode upserts in-place preserving original UUID and syncedAt without duplicates',
+      () async {
+        final appDb = await createInMemoryDb();
+        addTearDown(appDb.close);
+        final foodRepo = FoodRepositoryImpl(appDb);
+
+        final t1 = DateTime.utc(2026, 12, 28, 10, 0);
+        final t2 = DateTime.utc(2026, 12, 29, 14, 30);
+
+        final first = FoodItem(
+          id: 'custom_original_uuid_1',
+          name: 'Iogurte Natural v1',
+          brand: 'MarcaA',
+          category: 'Laticínios',
+          barcode: '7891234567890',
+          source: FoodSource.custom,
+          kcalPer100g: 60,
+          proteinPer100g: 5,
+          carbsPer100g: 6,
+          fatPer100g: 2,
+          defaultServingG: 160,
+          updatedAt: t1,
+          syncedAt: t1,
+        );
+        await foodRepo.saveFood(first);
+
+        // Second save arrives with a brand-new UUID and updated label macros for the same EAN
+        final second = FoodItem(
+          id: 'custom_duplicate_uuid_2',
+          name: 'Iogurte Proteico Atualizado v2',
+          brand: 'MarcaA',
+          category: 'Laticínios',
+          barcode: ' 7891234567890 ',
+          source: FoodSource.custom,
+          kcalPer100g: 75,
+          proteinPer100g: 10.5,
+          carbsPer100g: 5.5,
+          fatPer100g: 1.2,
+          defaultServingG: 170,
+          updatedAt: t2,
+        );
+        await foodRepo.saveFood(second);
+
+        final allCustom = await foodRepo.getCustomFoods(includeDeleted: true);
+        expect(allCustom.length, 1);
+        expect(allCustom.single.id, 'custom_original_uuid_1');
+        expect(allCustom.single.name, 'Iogurte Proteico Atualizado v2');
+        expect(allCustom.single.kcalPer100g, 75);
+        expect(allCustom.single.proteinPer100g, 10.5);
+        expect(allCustom.single.defaultServingG, 170);
+        expect(allCustom.single.barcode, '7891234567890');
+        expect(allCustom.single.updatedAt, t2);
+        // Preserved syncedAt so editing never downgrades a synced item to unsynced!
+        expect(allCustom.single.syncedAt, t1);
+      },
+    );
+
+    test(
+      'deleting unsynced records (synced_at == null) physically removes rows from SQLite with zero tombstones across foods, meal_logs, and saved_meals',
+      () async {
+        final appDb = await createInMemoryDb();
+        addTearDown(appDb.close);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+        final logRepo = MealLogRepositoryImpl(appDb);
+        final savedMealRepo = SavedMealRepositoryImpl(appDb);
+        final now = DateTime.utc(2026, 12, 29, 12, 0);
+
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'unsynced_food_1',
+            name: 'Snack Temporário',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 100,
+            proteinPer100g: 5,
+            carbsPer100g: 15,
+            fatPer100g: 2,
+            updatedAt: now,
+          ),
+        );
+        await logRepo.saveEntries([
+          MealLogEntry(
+            id: 'unsynced_log_1',
+            date: '2026-12-29',
+            mealType: MealType.snack,
+            foodName: 'Snack Temporário',
+            grams: 50,
+            kcalPer100g: 100,
+            proteinPer100g: 5,
+            carbsPer100g: 15,
+            fatPer100g: 2,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        ]);
+        await savedMealRepo.saveSavedMeal(
+          SavedMeal(
+            id: 'unsynced_fav_1',
+            name: 'Combo Temporário',
+            defaultMealType: MealType.snack,
+            items: const [],
+            updatedAt: now,
+          ),
+        );
+
+        await foodRepo.softDeleteFood('unsynced_food_1');
+        await logRepo.softDeleteEntry('unsynced_log_1');
+        await savedMealRepo.softDeleteSavedMeal('unsynced_fav_1');
+
+        // Zero rows left even when includeDeleted: true!
+        expect(await foodRepo.getCustomFoods(includeDeleted: true), isEmpty);
+        expect(
+          await logRepo.getLogsForMonth('2026-12', includeDeleted: true),
+          isEmpty,
+        );
+        expect(
+          await savedMealRepo.getSavedMeals(includeDeleted: true),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'SQLite v3->v4 migration stamps non-null synced_at on pre-existing rows (anti-resurrection) while new rows start with synced_at == null',
+      () async {
+        final tempDir =
+            await Directory.systemTemp.createTemp('nutricut_v3_to_v4_mig_');
+        addTearDown(() async {
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+        final dbPath = p.join(tempDir.path, 'legacy_v3.db');
+
+        // Build realistic v3 DB without `synced_at` column
+        final v3Db = await openDatabase(
+          dbPath,
+          version: 3,
+          onCreate: (db, version) async {
+            await db.execute('''
+              CREATE TABLE foods (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, brand TEXT, category TEXT NOT NULL,
+                barcode TEXT, source TEXT NOT NULL, kcal_100g REAL NOT NULL, protein_100g REAL NOT NULL,
+                carbs_100g REAL NOT NULL, fat_100g REAL NOT NULL, fiber_100g REAL NOT NULL DEFAULT 0,
+                default_serving_g REAL NOT NULL DEFAULT 100, default_serving_label TEXT,
+                aliases TEXT, normalized_search TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+              );
+            ''');
+            await db.execute('''
+              CREATE TABLE meal_logs (
+                id TEXT PRIMARY KEY, date TEXT NOT NULL, year_month TEXT NOT NULL,
+                meal_type TEXT NOT NULL, food_id TEXT, food_name TEXT NOT NULL,
+                grams REAL NOT NULL, kcal_100g REAL NOT NULL, protein_100g REAL NOT NULL,
+                carbs_100g REAL NOT NULL, fat_100g REAL NOT NULL, fiber_100g REAL NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'manual', notes TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+              );
+            ''');
+            await db.execute('''
+              CREATE TABLE saved_meals (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, default_meal_type TEXT NOT NULL,
+                items_json TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+              );
+            ''');
+            await db.execute(
+              'CREATE TABLE sync_metadata (file_path TEXT PRIMARY KEY, remote_sha TEXT, last_synced_at TEXT, dirty INTEGER NOT NULL DEFAULT 0);',
+            );
+            await db.execute(
+              'CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);',
+            );
+
+            await db.insert('foods', {
+              'id': 'pre_v4_custom',
+              'name': 'Granola Pré-v4',
+              'category': 'Meus Alimentos',
+              'source': 'custom',
+              'kcal_100g': 410.0,
+              'protein_100g': 9.0,
+              'carbs_100g': 65.0,
+              'fat_100g': 12.0,
+              'fiber_100g': 7.0,
+              'default_serving_g': 40.0,
+              'normalized_search': 'granola pre v4',
+              'updated_at': '2026-12-20T09:00:00.000Z',
+            });
+            await db.insert('meal_logs', {
+              'id': 'pre_v4_log',
+              'date': '2026-12-20',
+              'year_month': '2026-12',
+              'meal_type': 'breakfast',
+              'food_id': 'pre_v4_custom',
+              'food_name': 'Granola Pré-v4',
+              'grams': 40.0,
+              'kcal_100g': 410.0,
+              'protein_100g': 9.0,
+              'carbs_100g': 65.0,
+              'fat_100g': 12.0,
+              'fiber_100g': 7.0,
+              'source': 'manual',
+              'created_at': '2026-12-20T09:00:00.000Z',
+              'updated_at': '2026-12-20T09:00:00.000Z',
+            });
+            await db.insert('saved_meals', {
+              'id': 'pre_v4_fav',
+              'name': 'Café Pré-v4',
+              'default_meal_type': 'breakfast',
+              'items_json': '[]',
+              'updated_at': '2026-12-20T09:00:00.000Z',
+            });
+          },
+        );
+        await v3Db.close();
+
+        // Upgrade in-place to AppDatabase v4
+        final appDb = AppDatabase(
+          overrideDbPath: dbPath,
+          tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+        );
+        addTearDown(appDb.close);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+        final logRepo = MealLogRepositoryImpl(appDb);
+        final savedMealRepo = SavedMealRepositoryImpl(appDb);
+
+        // 1. Pre-existing records MUST have non-null synced_at matching updated_at
+        final preFood = await foodRepo.findById('pre_v4_custom');
+        expect(preFood, isNotNull);
+        expect(preFood!.syncedAt, DateTime.utc(2026, 12, 20, 9, 0));
+
+        final preLog = (await logRepo.getLogsForDate('2026-12-20')).single;
+        expect(preLog.syncedAt, DateTime.utc(2026, 12, 20, 9, 0));
+
+        final preFav = (await savedMealRepo.getSavedMeals()).single;
+        expect(preFav.syncedAt, DateTime.utc(2026, 12, 20, 9, 0));
+
+        // Deleting a migrated pre-v4 food MUST emit a tombstone (never hard-delete!)
+        await foodRepo.softDeleteFood('pre_v4_custom');
+        final withTomb = await foodRepo.getCustomFoods(includeDeleted: true);
+        expect(withTomb.length, 1);
+        expect(withTomb.single.isDeleted, isTrue);
+
+        // 2. Newly created record AFTER v4 starts with synced_at == null
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'post_v4_custom',
+            name: 'Novo Pós-v4',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 150,
+            proteinPer100g: 10,
+            carbsPer100g: 20,
+            fatPer100g: 3,
+            updatedAt: DateTime.utc(2026, 12, 29, 12, 0),
+          ),
+        );
+        final postFood = await foodRepo.findById('post_v4_custom');
+        expect(postFood?.syncedAt, isNull);
+      },
+    );
+  });
 }

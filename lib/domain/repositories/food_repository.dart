@@ -42,5 +42,7 @@ abstract class FoodRepository {
   Future<void> saveFood(FoodItem item);
   Future<void> softDeleteFood(String id);
   Future<void> upsertMany(List<FoodItem> items);
+  Future<void> markSynced(List<String> ids, DateTime syncedAt);
+  Future<void> hardDeleteByIds(List<String> ids);
   Future<int> countFoods();
 }

@@ -11,4 +11,6 @@ abstract class MealLogRepository {
   Future<void> updateEntry(MealLogEntry entry);
   Future<void> softDeleteEntry(String id);
   Future<void> upsertManyFromSync(List<MealLogEntry> entries);
+  Future<void> markSynced(List<String> ids, DateTime syncedAt);
+  Future<void> hardDeleteByIds(List<String> ids);
 }

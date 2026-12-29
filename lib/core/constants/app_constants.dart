@@ -37,5 +37,5 @@ class AppConstants {
   // Local assets & SQLite
   static const String tacoAssetPath = 'assets/data/taco_base.json';
   static const String databaseFileName = 'nutricut.db';
-  static const int databaseVersion = 3;
+  static const int databaseVersion = 4;
 }

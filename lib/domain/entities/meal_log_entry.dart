@@ -20,6 +20,7 @@ class MealLogEntry {
   final DateTime createdAt;
   final DateTime updatedAt;
   final DateTime? deletedAt; // Soft-delete tombstone for cross-device GitHub merge
+  final DateTime? syncedAt; // Local sync watermark (null => never pushed to GitHub)
 
   const MealLogEntry({
     required this.id,
@@ -38,6 +39,7 @@ class MealLogEntry {
     required this.createdAt,
     required this.updatedAt,
     this.deletedAt,
+    this.syncedAt,
   });
 
   bool get isDeleted => deletedAt != null;
@@ -77,6 +79,8 @@ class MealLogEntry {
     DateTime? updatedAt,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
+    DateTime? syncedAt,
+    bool clearSyncedAt = false,
   }) {
     return MealLogEntry(
       id: id ?? this.id,
@@ -95,6 +99,7 @@ class MealLogEntry {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
     );
   }
 
@@ -116,19 +121,20 @@ class MealLogEntry {
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
         'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        'synced_at': syncedAt?.toUtc().toIso8601String(),
       };
 
   factory MealLogEntry.fromDbMap(Map<String, dynamic> map) => MealLogEntry(
         id: map['id'] as String,
-        date: map['date'] as String,
+        date: (map['date'] as String?) ?? '1970-01-01',
         mealType: MealType.fromKey(map['meal_type'] as String?),
         foodId: map['food_id'] as String?,
-        foodName: map['food_name'] as String,
-        grams: (map['grams'] as num).toDouble(),
-        kcalPer100g: (map['kcal_100g'] as num).toDouble(),
-        proteinPer100g: (map['protein_100g'] as num).toDouble(),
-        carbsPer100g: (map['carbs_100g'] as num).toDouble(),
-        fatPer100g: (map['fat_100g'] as num).toDouble(),
+        foodName: (map['food_name'] as String?) ?? '',
+        grams: ((map['grams'] as num?) ?? 0).toDouble(),
+        kcalPer100g: ((map['kcal_100g'] as num?) ?? 0).toDouble(),
+        proteinPer100g: ((map['protein_100g'] as num?) ?? 0).toDouble(),
+        carbsPer100g: ((map['carbs_100g'] as num?) ?? 0).toDouble(),
+        fatPer100g: ((map['fat_100g'] as num?) ?? 0).toDouble(),
         fiberPer100g: ((map['fiber_100g'] as num?) ?? 0).toDouble(),
         source: (map['source'] as String?) ?? 'manual',
         notes: map['notes'] as String?,
@@ -138,6 +144,9 @@ class MealLogEntry {
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         deletedAt: map['deleted_at'] != null
             ? DateTime.tryParse(map['deleted_at'] as String)
+            : null,
+        syncedAt: map['synced_at'] != null
+            ? DateTime.tryParse(map['synced_at'] as String)
             : null,
       );
 
@@ -157,11 +166,47 @@ class MealLogEntry {
         'notes': notes,
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
-        'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        if (deletedAt != null) 'deleted_at': deletedAt!.toUtc().toIso8601String(),
       };
 
-  factory MealLogEntry.fromSyncJson(Map<String, dynamic> json) =>
-      MealLogEntry.fromDbMap(json);
+  Map<String, dynamic> toMinimalTombstoneJson() => {
+        'id': id,
+        'deleted_at': (deletedAt ?? updatedAt).toUtc().toIso8601String(),
+      };
+
+  factory MealLogEntry.fromMinimalTombstoneJson(
+    Map<String, dynamic> json, {
+    required String yearMonth,
+    DateTime? syncedAt,
+  }) {
+    final deletedAt = DateTime.tryParse((json['deleted_at'] as String?) ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    return MealLogEntry(
+      id: json['id'] as String,
+      date: '$yearMonth-01',
+      mealType: MealType.snack,
+      foodName: '',
+      grams: 0,
+      kcalPer100g: 0,
+      proteinPer100g: 0,
+      carbsPer100g: 0,
+      fatPer100g: 0,
+      createdAt: deletedAt.toUtc(),
+      updatedAt: deletedAt.toUtc(),
+      deletedAt: deletedAt.toUtc(),
+      syncedAt: (syncedAt ?? deletedAt).toUtc(),
+    );
+  }
+
+  factory MealLogEntry.fromSyncJson(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final parsed = MealLogEntry.fromDbMap(json);
+    return parsed.copyWith(
+      syncedAt: (syncedAt ?? parsed.updatedAt).toUtc(),
+    );
+  }
 }
 
 /// Aggregated macro totals for a day or a single meal section.

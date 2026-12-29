@@ -36,6 +36,7 @@ class FoodItem {
   final String? aliases;
   final DateTime updatedAt;
   final DateTime? deletedAt;
+  final DateTime? syncedAt;
 
   const FoodItem({
     required this.id,
@@ -54,6 +55,7 @@ class FoodItem {
     this.aliases,
     required this.updatedAt,
     this.deletedAt,
+    this.syncedAt,
   });
 
   bool get isDeleted => deletedAt != null;
@@ -86,6 +88,7 @@ class FoodItem {
     String? brand,
     String? category,
     String? barcode,
+    bool clearBarcode = false,
     FoodSource? source,
     double? kcalPer100g,
     double? proteinPer100g,
@@ -98,13 +101,15 @@ class FoodItem {
     DateTime? updatedAt,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
+    DateTime? syncedAt,
+    bool clearSyncedAt = false,
   }) {
     return FoodItem(
       id: id ?? this.id,
       name: name ?? this.name,
       brand: brand ?? this.brand,
       category: category ?? this.category,
-      barcode: barcode ?? this.barcode,
+      barcode: clearBarcode ? null : (barcode ?? this.barcode),
       source: source ?? this.source,
       kcalPer100g: kcalPer100g ?? this.kcalPer100g,
       proteinPer100g: proteinPer100g ?? this.proteinPer100g,
@@ -116,6 +121,7 @@ class FoodItem {
       aliases: aliases ?? this.aliases,
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
     );
   }
 
@@ -137,19 +143,20 @@ class FoodItem {
         'normalized_search': normalizedSearchIndex,
         'updated_at': updatedAt.toUtc().toIso8601String(),
         'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        'synced_at': syncedAt?.toUtc().toIso8601String(),
       };
 
   factory FoodItem.fromDbMap(Map<String, dynamic> map) => FoodItem(
         id: map['id'] as String,
-        name: map['name'] as String,
+        name: (map['name'] as String?) ?? '',
         brand: map['brand'] as String?,
         category: (map['category'] as String?) ?? 'Outros',
         barcode: map['barcode'] as String?,
         source: FoodSource.fromKey(map['source'] as String?),
-        kcalPer100g: (map['kcal_100g'] as num).toDouble(),
-        proteinPer100g: (map['protein_100g'] as num).toDouble(),
-        carbsPer100g: (map['carbs_100g'] as num).toDouble(),
-        fatPer100g: (map['fat_100g'] as num).toDouble(),
+        kcalPer100g: ((map['kcal_100g'] as num?) ?? 0).toDouble(),
+        proteinPer100g: ((map['protein_100g'] as num?) ?? 0).toDouble(),
+        carbsPer100g: ((map['carbs_100g'] as num?) ?? 0).toDouble(),
+        fatPer100g: ((map['fat_100g'] as num?) ?? 0).toDouble(),
         fiberPer100g: ((map['fiber_100g'] as num?) ?? 0).toDouble(),
         defaultServingG: ((map['default_serving_g'] as num?) ?? 100).toDouble(),
         defaultServingLabel: map['default_serving_label'] as String?,
@@ -158,6 +165,9 @@ class FoodItem {
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         deletedAt: map['deleted_at'] != null
             ? DateTime.tryParse(map['deleted_at'] as String)
+            : null,
+        syncedAt: map['synced_at'] != null
+            ? DateTime.tryParse(map['synced_at'] as String)
             : null,
       );
 
@@ -177,11 +187,44 @@ class FoodItem {
         'default_serving_label': defaultServingLabel,
         'aliases': aliases,
         'updated_at': updatedAt.toUtc().toIso8601String(),
-        'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        if (deletedAt != null) 'deleted_at': deletedAt!.toUtc().toIso8601String(),
       };
 
-  factory FoodItem.fromSyncJson(Map<String, dynamic> json) =>
-      FoodItem.fromDbMap(json);
+  Map<String, dynamic> toMinimalTombstoneJson() => {
+        'id': id,
+        'deleted_at': (deletedAt ?? updatedAt).toUtc().toIso8601String(),
+      };
+
+  factory FoodItem.fromMinimalTombstoneJson(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final deletedAt = DateTime.tryParse((json['deleted_at'] as String?) ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    return FoodItem(
+      id: json['id'] as String,
+      name: '',
+      category: 'Meus Alimentos',
+      source: FoodSource.custom,
+      kcalPer100g: 0,
+      proteinPer100g: 0,
+      carbsPer100g: 0,
+      fatPer100g: 0,
+      updatedAt: deletedAt.toUtc(),
+      deletedAt: deletedAt.toUtc(),
+      syncedAt: (syncedAt ?? deletedAt).toUtc(),
+    );
+  }
+
+  factory FoodItem.fromSyncJson(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final parsed = FoodItem.fromDbMap(json);
+    return parsed.copyWith(
+      syncedAt: (syncedAt ?? parsed.updatedAt).toUtc(),
+    );
+  }
 
   factory FoodItem.fromTacoAssetJson(Map<String, dynamic> json) => FoodItem(
         id: json['id'] as String,

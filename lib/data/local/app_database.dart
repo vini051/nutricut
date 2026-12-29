@@ -142,6 +142,64 @@ class AppDatabase {
         await batch.commit(noResult: true);
       }
     }
+
+    if (oldVersion < 4) {
+      await _migrateToV4SyncedAt(db);
+    }
+  }
+
+  /// Idempotent v4 migration: adds nullable `synced_at TEXT` to `foods`,
+  /// `meal_logs`, and `saved_meals`.
+  ///
+  /// Critical anti-resurrection rule: pre-existing records already in SQLite
+  /// before v4 are conservatively stamped with `synced_at = COALESCE(updated_at, utcNow)`
+  /// so deleting them after an in-place app upgrade still emits a tombstone
+  /// rather than hard-deleting a record that may already live on GitHub.
+  /// Newly inserted rows after v4 start with `synced_at = NULL`.
+  Future<void> _migrateToV4SyncedAt(Database db) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final tableRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    final tables = {for (final r in tableRows) r['name'] as String};
+
+    Future<bool> addSyncedAtColumnIfMissing(String table) async {
+      if (!tables.contains(table)) return false;
+      final cols = await db.rawQuery("PRAGMA table_info('$table')");
+      final hasCol = cols.any((c) => c['name'] == 'synced_at');
+      if (!hasCol) {
+        await db.execute('ALTER TABLE $table ADD COLUMN synced_at TEXT;');
+        return true;
+      }
+      return false;
+    }
+
+    final addedFoods = await addSyncedAtColumnIfMissing('foods');
+    if (addedFoods) {
+      await db.rawUpdate(
+        "UPDATE foods SET synced_at = COALESCE(updated_at, ?) "
+        "WHERE source != ? AND synced_at IS NULL",
+        [nowIso, FoodSource.taco.key],
+      );
+    }
+
+    final addedLogs = await addSyncedAtColumnIfMissing('meal_logs');
+    if (addedLogs) {
+      await db.rawUpdate(
+        'UPDATE meal_logs SET synced_at = COALESCE(updated_at, ?) '
+        'WHERE synced_at IS NULL',
+        [nowIso],
+      );
+    }
+
+    final addedSavedMeals = await addSyncedAtColumnIfMissing('saved_meals');
+    if (addedSavedMeals) {
+      await db.rawUpdate(
+        'UPDATE saved_meals SET synced_at = COALESCE(updated_at, ?) '
+        'WHERE synced_at IS NULL',
+        [nowIso],
+      );
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -163,7 +221,8 @@ class AppDatabase {
         aliases TEXT,
         normalized_search TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        synced_at TEXT
       );
     ''');
 
@@ -185,7 +244,8 @@ class AppDatabase {
         notes TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        synced_at TEXT
       );
     ''');
 
@@ -196,7 +256,8 @@ class AppDatabase {
         default_meal_type TEXT NOT NULL,
         items_json TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        synced_at TEXT
       );
     ''');
 

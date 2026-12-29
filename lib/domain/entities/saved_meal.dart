@@ -68,6 +68,7 @@ class SavedMeal {
   final List<SavedMealItem> items;
   final DateTime updatedAt;
   final DateTime? deletedAt;
+  final DateTime? syncedAt;
 
   const SavedMeal({
     required this.id,
@@ -76,6 +77,7 @@ class SavedMeal {
     required this.items,
     required this.updatedAt,
     this.deletedAt,
+    this.syncedAt,
   });
 
   bool get isDeleted => deletedAt != null;
@@ -93,6 +95,8 @@ class SavedMeal {
     DateTime? updatedAt,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
+    DateTime? syncedAt,
+    bool clearSyncedAt = false,
   }) {
     return SavedMeal(
       id: id ?? this.id,
@@ -101,6 +105,7 @@ class SavedMeal {
       items: items ?? this.items,
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+      syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
     );
   }
 
@@ -111,13 +116,15 @@ class SavedMeal {
         'items_json': jsonEncode(items.map((e) => e.toJson()).toList()),
         'updated_at': updatedAt.toUtc().toIso8601String(),
         'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        'synced_at': syncedAt?.toUtc().toIso8601String(),
       };
 
   factory SavedMeal.fromDbMap(Map<String, dynamic> map) {
-    final decoded = jsonDecode(map['items_json'] as String) as List<dynamic>;
+    final rawJson = (map['items_json'] as String?) ?? '[]';
+    final decoded = jsonDecode(rawJson) as List<dynamic>;
     return SavedMeal(
       id: map['id'] as String,
-      name: map['name'] as String,
+      name: (map['name'] as String?) ?? '',
       defaultMealType: MealType.fromKey(map['default_meal_type'] as String?),
       items: decoded
           .map((e) => SavedMealItem.fromJson(e as Map<String, dynamic>))
@@ -126,6 +133,9 @@ class SavedMeal {
           DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
       deletedAt: map['deleted_at'] != null
           ? DateTime.tryParse(map['deleted_at'] as String)
+          : null,
+      syncedAt: map['synced_at'] != null
+          ? DateTime.tryParse(map['synced_at'] as String)
           : null,
     );
   }
@@ -136,23 +146,50 @@ class SavedMeal {
         'default_meal_type': defaultMealType.key,
         'items': items.map((e) => e.toJson()).toList(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
-        'deleted_at': deletedAt?.toUtc().toIso8601String(),
+        if (deletedAt != null) 'deleted_at': deletedAt!.toUtc().toIso8601String(),
       };
 
-  factory SavedMeal.fromSyncJson(Map<String, dynamic> json) {
-    final rawItems = (json['items'] as List<dynamic>? ?? []);
+  Map<String, dynamic> toMinimalTombstoneJson() => {
+        'id': id,
+        'deleted_at': (deletedAt ?? updatedAt).toUtc().toIso8601String(),
+      };
+
+  factory SavedMeal.fromMinimalTombstoneJson(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final deletedAt = DateTime.tryParse((json['deleted_at'] as String?) ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     return SavedMeal(
       id: json['id'] as String,
-      name: json['name'] as String,
+      name: '',
+      defaultMealType: MealType.lunch,
+      items: const [],
+      updatedAt: deletedAt.toUtc(),
+      deletedAt: deletedAt.toUtc(),
+      syncedAt: (syncedAt ?? deletedAt).toUtc(),
+    );
+  }
+
+  factory SavedMeal.fromSyncJson(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final rawItems = (json['items'] as List<dynamic>? ?? []);
+    final updatedAt = DateTime.tryParse((json['updated_at'] as String?) ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    return SavedMeal(
+      id: json['id'] as String,
+      name: (json['name'] as String?) ?? '',
       defaultMealType: MealType.fromKey(json['default_meal_type'] as String?),
       items: rawItems
           .map((e) => SavedMealItem.fromJson(e as Map<String, dynamic>))
           .toList(),
-      updatedAt: DateTime.tryParse((json['updated_at'] as String?) ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      updatedAt: updatedAt,
       deletedAt: json['deleted_at'] != null
           ? DateTime.tryParse(json['deleted_at'] as String)
           : null,
+      syncedAt: (syncedAt ?? updatedAt).toUtc(),
     );
   }
 }
