@@ -6,6 +6,7 @@ import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/data/local/app_database.dart';
 import 'package:nutricut/data/local/secure_storage_service.dart';
+import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/repositories/settings_repository_impl.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
@@ -281,15 +282,26 @@ class GitHubSyncService {
             ));
 
     if (needsPush) {
-      final newSha = await _putRemoteFile(
+      final newSha = await _putWithConflictRetry(
         owner: owner,
         repo: repo,
         branch: branch,
         pat: pat,
         path: path,
-        content: local.toSyncJson(),
-        sha: remote?.sha,
+        initialSha: remote?.sha,
         commitMessage: 'nutricut: sync settings',
+        buildPayload: (freshRemote) async {
+          var latestSettings = local;
+          if (freshRemote != null) {
+            final remerged = local.mergeFromSyncJson(freshRemote.json);
+            if (remerged.updatedAt != local.updatedAt) {
+              await _settingsRepo.saveFromSync(remerged);
+              latestSettings = remerged;
+              pulled = 1;
+            }
+          }
+          return latestSettings.toSyncJson();
+        },
       );
       await _appDb.updateSyncMetadata(
         filePath: path,
@@ -349,10 +361,12 @@ class GitHubSyncService {
           (remote.json['saved_meals'] as List<dynamic>? ?? []);
 
       final remoteFoods = remoteFoodsRaw
-          .map((e) => FoodItem.fromSyncJson(e as Map<String, dynamic>))
+          .whereType<Map<String, dynamic>>()
+          .map(FoodItem.fromSyncJson)
           .toList();
       final remoteMeals = remoteMealsRaw
-          .map((e) => SavedMeal.fromSyncJson(e as Map<String, dynamic>))
+          .whereType<Map<String, dynamic>>()
+          .map(SavedMeal.fromSyncJson)
           .toList();
 
       final foodMerge = mergeCustomFoods(localFoods, remoteFoods);
@@ -381,12 +395,6 @@ class GitHubSyncService {
 
     var pushed = 0;
     if (needsPush) {
-      final payload = {
-        'schema_version': 1,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-        'custom_foods': mergedFoods.map((f) => f.toSyncJson()).toList(),
-        'saved_meals': mergedMeals.map((m) => m.toSyncJson()).toList(),
-      };
       final newSha = await _putWithConflictRetry(
         owner: owner,
         repo: repo,
@@ -395,7 +403,45 @@ class GitHubSyncService {
         path: path,
         initialSha: remote?.sha,
         commitMessage: 'nutricut: sync custom foods & favorite meals',
-        buildPayload: (_) async => payload,
+        buildPayload: (freshRemote) async {
+          var latestFoods = mergedFoods;
+          var latestMeals = mergedMeals;
+          if (freshRemote != null) {
+            final freshRemoteFoods =
+                (freshRemote.json['custom_foods'] as List<dynamic>? ?? [])
+                    .whereType<Map<String, dynamic>>()
+                    .map(FoodItem.fromSyncJson)
+                    .toList();
+            final freshRemoteMeals =
+                (freshRemote.json['saved_meals'] as List<dynamic>? ?? [])
+                    .whereType<Map<String, dynamic>>()
+                    .map(SavedMeal.fromSyncJson)
+                    .toList();
+
+            final remergedFoods = mergeCustomFoods(mergedFoods, freshRemoteFoods);
+            final remergedMeals = mergeSavedMeals(mergedMeals, freshRemoteMeals);
+            if (remergedFoods.toUpdateLocally.isNotEmpty) {
+              await _foodRepo.upsertMany(remergedFoods.toUpdateLocally);
+              mergedCount += remergedFoods.toUpdateLocally.length;
+              pulled = 1;
+            }
+            if (remergedMeals.toUpdateLocally.isNotEmpty) {
+              await _savedMealRepo.upsertManyFromSync(
+                remergedMeals.toUpdateLocally,
+              );
+              mergedCount += remergedMeals.toUpdateLocally.length;
+              pulled = 1;
+            }
+            latestFoods = remergedFoods.merged;
+            latestMeals = remergedMeals.merged;
+          }
+          return {
+            'schema_version': 1,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+            'custom_foods': latestFoods.map((f) => f.toSyncJson()).toList(),
+            'saved_meals': latestMeals.map((m) => m.toSyncJson()).toList(),
+          };
+        },
       );
       await _appDb.updateSyncMetadata(
         filePath: path,
@@ -553,6 +599,13 @@ class GitHubSyncService {
         } else if (l.updatedAt.isAfter(r.updatedAt)) {
           merged.add(l);
           remoteNeedsUpdate = true;
+        } else if (r.isDeleted && !l.isDeleted) {
+          // Tombstone wins on exact timestamp tie so deletions never resurrect
+          merged.add(r);
+          toUpdateLocally.add(r);
+        } else if (l.isDeleted && !r.isDeleted) {
+          merged.add(l);
+          remoteNeedsUpdate = true;
         } else {
           merged.add(l);
         }
@@ -601,6 +654,12 @@ class GitHubSyncService {
         } else if (l.updatedAt.isAfter(r.updatedAt)) {
           merged.add(l);
           remoteNeedsUpdate = true;
+        } else if (r.isDeleted && !l.isDeleted) {
+          merged.add(r);
+          toUpdateLocally.add(r);
+        } else if (l.isDeleted && !r.isDeleted) {
+          merged.add(l);
+          remoteNeedsUpdate = true;
         } else {
           merged.add(l);
         }
@@ -643,6 +702,12 @@ class GitHubSyncService {
         } else if (l.updatedAt.isAfter(r.updatedAt)) {
           merged.add(l);
           remoteNeedsUpdate = true;
+        } else if (r.isDeleted && !l.isDeleted) {
+          merged.add(r);
+          toUpdateLocally.add(r);
+        } else if (l.isDeleted && !r.isDeleted) {
+          merged.add(l);
+          remoteNeedsUpdate = true;
         } else {
           merged.add(l);
         }
@@ -666,7 +731,10 @@ class GitHubSyncService {
     final uri = Uri.parse(
       '${AppConstants.githubApiBaseUrl}/repos/$owner/$repo/contents/$path?ref=$branch',
     );
-    final resp = await _send(() => _client.get(uri, headers: _headers(pat)));
+    final resp = await _send(
+      () => _client.get(uri, headers: _headers(pat)),
+      secretToRedact: pat,
+    );
 
     if (resp.statusCode == 404) return null;
     if (resp.statusCode == 401 || resp.statusCode == 403) {
@@ -706,41 +774,45 @@ class GitHubSyncService {
     required String commitMessage,
     required Future<Map<String, dynamic>> Function(_RemoteFileResult? freshRemote)
         buildPayload,
+    int maxConflictRetries = 2,
   }) async {
-    try {
-      final payload = await buildPayload(null);
-      return await _putRemoteFile(
-        owner: owner,
-        repo: repo,
-        branch: branch,
-        pat: pat,
-        path: path,
-        content: payload,
-        sha: initialSha,
-        commitMessage: commitMessage,
-      );
-    } on AppException catch (e) {
-      if (e.type != AppErrorType.githubConflict) rethrow;
-      // HTTP 409 SHA conflict: re-fetch latest remote, re-merge, and retry once
-      final fresh = await _getRemoteFile(
-        owner: owner,
-        repo: repo,
-        branch: branch,
-        pat: pat,
-        path: path,
-      );
-      final remergedPayload = await buildPayload(fresh);
-      return await _putRemoteFile(
-        owner: owner,
-        repo: repo,
-        branch: branch,
-        pat: pat,
-        path: path,
-        content: remergedPayload,
-        sha: fresh?.sha,
-        commitMessage: '$commitMessage (merge)',
-      );
+    var currentSha = initialSha;
+    _RemoteFileResult? fresh;
+
+    for (var attempt = 0; attempt <= maxConflictRetries; attempt++) {
+      final payload = await buildPayload(fresh);
+      try {
+        return await _putRemoteFile(
+          owner: owner,
+          repo: repo,
+          branch: branch,
+          pat: pat,
+          path: path,
+          content: payload,
+          sha: currentSha,
+          commitMessage: attempt == 0 ? commitMessage : '$commitMessage (merge)',
+        );
+      } on AppException catch (e) {
+        if (e.type != AppErrorType.githubConflict ||
+            attempt >= maxConflictRetries) {
+          rethrow;
+        }
+        // HTTP 409 / 422 SHA conflict: re-fetch latest remote, re-merge, and retry
+        fresh = await _getRemoteFile(
+          owner: owner,
+          repo: repo,
+          branch: branch,
+          pat: pat,
+          path: path,
+        );
+        currentSha = fresh?.sha;
+      }
     }
+
+    throw const AppException(
+      'Conflito de versão (SHA) persistente no GitHub.',
+      type: AppErrorType.githubConflict,
+    );
   }
 
   Future<String> _putRemoteFile({
@@ -770,9 +842,16 @@ class GitHubSyncService {
 
     final resp = await _send(
       () => _client.put(uri, headers: _headers(pat), body: jsonEncode(body)),
+      secretToRedact: pat,
     );
 
-    if (resp.statusCode == 409) {
+    final lowerBody = resp.body.toLowerCase();
+    final isShaConflict = resp.statusCode == 409 ||
+        (resp.statusCode == 422 &&
+            (lowerBody.contains('sha') ||
+                lowerBody.contains('does not match') ||
+                lowerBody.contains('invalid request')));
+    if (isShaConflict) {
       throw const AppException(
         'Conflito de versão (SHA) detectado no GitHub.',
         type: AppErrorType.githubConflict,
@@ -787,7 +866,10 @@ class GitHubSyncService {
     if (resp.statusCode != 200 && resp.statusCode != 201) {
       throw AppException(
         'Falha ao gravar $path no GitHub (HTTP ${resp.statusCode}).',
-        details: resp.body,
+        details: GeminiDebugLogStore.sanitizeSecretText(
+          resp.body,
+          knownSecrets: [pat],
+        ),
         type: AppErrorType.network,
       );
     }
@@ -805,13 +887,19 @@ class GitHubSyncService {
         'User-Agent': AppConstants.userAgent,
       };
 
-  Future<http.Response> _send(Future<http.Response> Function() request) async {
+  Future<http.Response> _send(
+    Future<http.Response> Function() request, {
+    String? secretToRedact,
+  }) async {
     try {
       return await request().timeout(const Duration(seconds: 25));
     } catch (e) {
       throw AppException(
         'Erro de rede ao comunicar com o GitHub.',
-        details: e.toString(),
+        details: GeminiDebugLogStore.sanitizeSecretText(
+          e.toString(),
+          knownSecrets: secretToRedact != null ? [secretToRedact] : const [],
+        ),
         type: AppErrorType.network,
       );
     }
