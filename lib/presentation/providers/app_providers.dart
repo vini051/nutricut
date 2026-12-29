@@ -245,25 +245,13 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       // Strict opt-in rule: NEVER save voice/photo/OFF/WEB_SEARCH/AI_ESTIMATE
       // items automatically into custom_foods. Persist ONLY when the user
       // explicitly opted in via per-item `draft.saveAsCustomFood == true`.
-      if (draft.saveAsCustomFood && draft.canSaveAsCustomFood) {
-        final newFood = FoodItem(
-          id: 'custom_${_uuid.v4()}',
-          name: draft.name,
-          brand: draft.brand,
-          category: 'Meus Alimentos',
-          barcode: draft.barcode,
-          source: FoodSource.custom,
-          kcalPer100g: draft.kcalPer100g,
-          proteinPer100g: draft.proteinPer100g,
-          carbsPer100g: draft.carbsPer100g,
-          fatPer100g: draft.fatPer100g,
-          fiberPer100g: draft.fiberPer100g,
-          defaultServingG: draft.grams,
-          defaultServingLabel: draft.householdMeasureNote,
-          updatedAt: now,
+      if (draft.saveAsCustomFood && draft.isEligibleForCatalogSave) {
+        final savedFood = await _persistDraftToCustomCatalog(
+          foodRepo: foodRepo,
+          draft: draft,
+          now: now,
         );
-        await foodRepo.saveFood(newFood);
-        foodId = newFood.id;
+        foodId = savedFood.id;
       }
 
       entries.add(
@@ -291,6 +279,75 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
     await ref.read(mealLogRepositoryProvider).saveEntries(entries);
     await reload();
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+  }
+
+  /// Decoupled catalog-only save ("Só salvar na base"): persists eligible
+  /// items exclusively into `custom_foods` (performing barcode upsert when EAN
+  /// is present) and triggers `/data/custom_foods.json` sync WITHOUT creating
+  /// any consumption records in `meal_logs`.
+  Future<int> saveDraftItemsToCatalogOnly(List<DraftMealItem> items) async {
+    if (items.isEmpty) return 0;
+    final now = DateTime.now().toUtc();
+    final foodRepo = ref.read(foodRepositoryProvider);
+    var savedCount = 0;
+
+    for (final draft in items) {
+      if (draft.name.trim().isEmpty) continue;
+      await _persistDraftToCustomCatalog(
+        foodRepo: foodRepo,
+        draft: draft,
+        now: now,
+      );
+      savedCount++;
+    }
+
+    if (savedCount > 0) {
+      unawaited(
+        ref.read(syncControllerProvider.notifier).triggerBackgroundPush(),
+      );
+    }
+    return savedCount;
+  }
+
+  Future<FoodItem> _persistDraftToCustomCatalog({
+    required FoodRepository foodRepo,
+    required DraftMealItem draft,
+    required DateTime now,
+  }) async {
+    final cleanBarcode = draft.barcode?.trim();
+    final hasBarcode = cleanBarcode != null && cleanBarcode.isNotEmpty;
+    final reusableCustomId =
+        (draft.foodId != null &&
+                draft.foodId!.isNotEmpty &&
+                draft.nutritionSource == NutritionDataSource.custom)
+            ? draft.foodId!
+            : 'custom_${_uuid.v4()}';
+    final defaultServingG =
+        (draft.grams.isFinite && draft.grams > 0) ? draft.grams : 100.0;
+
+    final candidate = FoodItem(
+      id: reusableCustomId,
+      name: draft.name.trim(),
+      brand: draft.brand,
+      category: 'Meus Alimentos',
+      barcode: hasBarcode ? cleanBarcode : null,
+      source: FoodSource.custom,
+      kcalPer100g: draft.kcalPer100g,
+      proteinPer100g: draft.proteinPer100g,
+      carbsPer100g: draft.carbsPer100g,
+      fatPer100g: draft.fatPer100g,
+      fiberPer100g: draft.fiberPer100g,
+      defaultServingG: defaultServingG,
+      defaultServingLabel: draft.householdMeasureNote,
+      updatedAt: now,
+    );
+    await foodRepo.saveFood(candidate);
+
+    if (hasBarcode) {
+      final persisted = await foodRepo.findByBarcode(cleanBarcode);
+      if (persisted != null) return persisted;
+    }
+    return candidate;
   }
 
   Future<void> updateEntry(MealLogEntry entry) async {

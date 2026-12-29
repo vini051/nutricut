@@ -133,6 +133,37 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   MealType get _effectiveMealType =>
       widget.defaultMealType ?? AppDateUtils.suggestMealTypeForTime();
 
+  Future<void> _handleReviewConfirmResult(
+    ReviewConfirmResult confirmed, {
+    required String loggedSuccessMessage,
+  }) async {
+    if (confirmed.saveToCatalogOnly) {
+      final savedCount = await ref
+          .read(dailyLogsProvider.notifier)
+          .saveDraftItemsToCatalogOnly(confirmed.items);
+      await _runSearch(_query);
+      if (mounted && savedCount > 0) {
+        AppSnackBar.show(
+          context,
+          savedCount == 1
+              ? 'Salvo em Meus Alimentos'
+              : '$savedCount itens salvos em Meus Alimentos',
+        );
+      }
+      return;
+    }
+
+    await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+          items: confirmed.items,
+          mealType: confirmed.mealType,
+          saveNewCustomFoods: confirmed.saveCustomFoods,
+        );
+    if (mounted) {
+      AppSnackBar.show(context, loggedSuccessMessage);
+      Navigator.of(context).pop();
+    }
+  }
+
   Future<void> _selectFood(FoodItem food) async {
     await AppHaptics.selection();
     if (!mounted) return;
@@ -148,18 +179,11 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       headerBadgeText: food.source.label,
     );
     if (confirmed != null && mounted) {
-      await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-            items: confirmed.items,
-            mealType: confirmed.mealType,
-            saveNewCustomFoods: confirmed.saveCustomFoods,
-          );
-      if (mounted) {
-        AppSnackBar.show(
-          context,
-          '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
-        );
-        Navigator.of(context).pop();
-      }
+      await _handleReviewConfirmResult(
+        confirmed,
+        loggedSuccessMessage:
+            '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
+      );
     }
   }
 
@@ -207,18 +231,11 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       );
 
       if (confirmed != null && mounted) {
-        await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-              items: confirmed.items,
-              mealType: confirmed.mealType,
-              saveNewCustomFoods: confirmed.saveCustomFoods,
-            );
-        if (mounted) {
-          AppSnackBar.show(
-            context,
-            '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
-          );
-          Navigator.of(context).pop();
-        }
+        await _handleReviewConfirmResult(
+          confirmed,
+          loggedSuccessMessage:
+              '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
+        );
       }
     } on AppException catch (e) {
       if (mounted) {

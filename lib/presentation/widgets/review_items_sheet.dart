@@ -15,12 +15,14 @@ class ReviewConfirmResult {
   final MealType mealType;
   final bool saveCustomFoods;
   final bool deleteRequested;
+  final bool saveToCatalogOnly;
 
   const ReviewConfirmResult({
     required this.items,
     required this.mealType,
     required this.saveCustomFoods,
     this.deleteRequested = false,
+    this.saveToCatalogOnly = false,
   });
 }
 
@@ -28,8 +30,9 @@ class ReviewConfirmResult {
 /// Every AI (audio/vision/text), barcode, or manual portion passes through here
 /// so the user can adjust grams (-10g / +10g / +50g or direct typing), swap
 /// between retained `CUSTOM`/`TACO` alternatives or live SQLite search, edit
-/// external item macros, opt-in per item to "Salvar nos Meus Alimentos", remove
-/// unwanted items, choose the meal period, and confirm explicitly.
+/// item macros, opt-in per item to "Salvar nos Meus Alimentos", save directly
+/// to catalog only ("Só salvar na base"), remove unwanted items, choose the
+/// meal period, and confirm explicitly.
 class ReviewItemsSheet extends StatefulWidget {
   final List<DraftMealItem> initialItems;
   final MealType initialMealType;
@@ -88,6 +91,7 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   late List<DraftMealItem> _items;
   final List<({int index, DraftMealItem item})> _removedHistory = [];
   int _addedSeq = 0;
+  bool _isSubmitting = false;
   late MealType _selectedMealType;
   late final Map<MealType, GlobalKey> _mealChipKeys;
   final GlobalKey _mealScrollKey = GlobalKey();
@@ -348,9 +352,13 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
         ? _items.isNotEmpty
         : activeItems.isNotEmpty;
 
+    final catalogItemsToSave = widget.isEditingExisting
+        ? const <DraftMealItem>[]
+        : resolveItemsToSaveToCatalog(_items);
+
     return DraggableScrollableSheet(
       expand: false,
-      initialChildSize: 0.82,
+      initialChildSize: 0.90,
       minChildSize: 0.48,
       maxChildSize: 0.95,
       builder: (context, scrollController) {
@@ -669,17 +677,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     else ...[
                       ...List.generate(_items.length, (idx) {
                         final item = _items[idx];
-                        final isExternalSource =
-                            item.nutritionSource ==
-                                NutritionDataSource.openFoodFacts ||
-                            item.nutritionSource ==
-                                NutritionDataSource.webSearch ||
-                            item.nutritionSource ==
-                                NutritionDataSource.aiEstimate;
-                        final showExternalControls =
-                            !widget.isEditingExisting &&
-                            item.canSaveAsCustomFood &&
-                            isExternalSource;
+                        final isEligible = item.isEligibleForCatalogSave;
+                        final showOptInToggle =
+                            !widget.isEditingExisting && isEligible;
                         return Padding(
                           padding: const EdgeInsets.only(bottom: 10),
                           child: _EditableDraftItemCard(
@@ -688,8 +688,8 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                             isDark: isDark,
                             canRemove: true,
                             canSwap: true,
-                            canEditMacros: showExternalControls,
-                            showOptInSaveToggle: showExternalControls,
+                            canEditMacros: !widget.isEditingExisting,
+                            showOptInSaveToggle: showOptInToggle,
                             allowZero:
                                 widget.isEditingExisting || _items.length > 1,
                             highlightDeleteIcon: widget.isEditingExisting,
@@ -731,9 +731,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                 ),
               ),
 
-              // Sticky Totals & Confirm CTA Footer
+              // Sticky Totals & Confirm / Catalog-Only CTA Footer
               Container(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerLow,
                   border: Border(top: BorderSide(color: scheme.outline)),
@@ -768,7 +768,51 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
+                    if (!widget.isEditingExisting &&
+                        catalogItemsToSave.isNotEmpty) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          key: const Key('review_save_catalog_only_button'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppTheme.emerald,
+                            side: BorderSide(
+                              color: AppTheme.emerald.withValues(alpha: 0.55),
+                            ),
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            visualDensity: VisualDensity.compact,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          onPressed: _isSubmitting
+                              ? null
+                              : () async {
+                                  setState(() => _isSubmitting = true);
+                                  await AppHaptics.confirm();
+                                  if (!context.mounted) return;
+                                  Navigator.of(context).pop(
+                                    ReviewConfirmResult(
+                                      items: catalogItemsToSave,
+                                      mealType: _selectedMealType,
+                                      saveCustomFoods: true,
+                                      saveToCatalogOnly: true,
+                                    ),
+                                  );
+                                },
+                          icon: const Icon(
+                            Icons.bookmark_add_outlined,
+                            size: 17,
+                          ),
+                          label: Text(
+                            'Só salvar na base (${catalogItemsToSave.length})',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                    ],
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
@@ -779,9 +823,10 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                 foregroundColor: Colors.white,
                               )
                             : null,
-                        onPressed: !canConfirm
+                        onPressed: (!canConfirm || _isSubmitting)
                             ? null
                             : () async {
+                                setState(() => _isSubmitting = true);
                                 await AppHaptics.confirm();
                                 if (!context.mounted) return;
                                 if (_isZeroDeleteState) {
@@ -1666,14 +1711,31 @@ class _EditDraftMacrosSheetState extends State<_EditDraftMacrosSheet> {
   void _apply() {
     if (!_formKey.currentState!.validate()) return;
     final i = widget.item;
+    final nextName = _nameCtrl.text.trim();
+    final nextKcal = _parseNum(_kcalCtrl, i.kcalPer100g);
+    final nextProt = _parseNum(_protCtrl, i.proteinPer100g);
+    final nextCarbs = _parseNum(_carbsCtrl, i.carbsPer100g);
+    final nextFat = _parseNum(_fatCtrl, i.fatPer100g);
+    final nextFiber = _parseNum(_fiberCtrl, i.fiberPer100g);
+
+    final didModify = nextName != i.name ||
+        (nextKcal - i.kcalPer100g).abs() >= 0.05 ||
+        (nextProt - i.proteinPer100g).abs() >= 0.05 ||
+        (nextCarbs - i.carbsPer100g).abs() >= 0.05 ||
+        (nextFat - i.fatPer100g).abs() >= 0.05 ||
+        (nextFiber - i.fiberPer100g).abs() >= 0.05;
+
     Navigator.of(context).pop(
       i.copyWith(
-        name: _nameCtrl.text.trim(),
-        kcalPer100g: _parseNum(_kcalCtrl, i.kcalPer100g),
-        proteinPer100g: _parseNum(_protCtrl, i.proteinPer100g),
-        carbsPer100g: _parseNum(_carbsCtrl, i.carbsPer100g),
-        fatPer100g: _parseNum(_fatCtrl, i.fatPer100g),
-        fiberPer100g: _parseNum(_fiberCtrl, i.fiberPer100g),
+        clearFoodId: didModify && i.nutritionSource == NutritionDataSource.taco,
+        name: nextName,
+        kcalPer100g: nextKcal,
+        proteinPer100g: nextProt,
+        carbsPer100g: nextCarbs,
+        fatPer100g: nextFat,
+        fiberPer100g: nextFiber,
+        editedInReview: i.editedInReview || didModify,
+        canSaveAsCustomFood: i.canSaveAsCustomFood || didModify,
       ),
     );
   }

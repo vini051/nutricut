@@ -434,6 +434,7 @@ Diretrizes universais obrigatórias:
     required Uint8List imageBytes,
     String mimeType = 'image/jpeg',
     required String model,
+    String? barcode,
   }) async {
     final apiKey = await _requireApiKey();
 
@@ -468,12 +469,16 @@ Regras obrigatórias:
 
     _throwIfDomainRejected(data);
 
+    final cleanBarcode = barcode?.trim();
     return NutritionLabelOcrResult(
       name: ((data['name'] as String?) ?? 'Alimento escaneado').trim(),
       brand: (data['brand'] as String?)?.trim().isNotEmpty == true
           ? (data['brand'] as String).trim()
           : null,
       category: ((data['category'] as String?) ?? 'Embalados').trim(),
+      barcode: (cleanBarcode != null && cleanBarcode.isNotEmpty)
+          ? cleanBarcode
+          : null,
       kcalPer100g: _safeDouble(data['kcal_per_100g']),
       proteinPer100g: _safeDouble(data['protein_per_100g']),
       carbsPer100g: _safeDouble(data['carbs_per_100g']),

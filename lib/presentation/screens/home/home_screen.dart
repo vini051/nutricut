@@ -27,7 +27,6 @@ import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
 import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
 import 'package:nutricut/presentation/widgets/meal_section_card.dart';
 import 'package:nutricut/presentation/widgets/multimodal_bottom_bar.dart';
-import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 import 'package:nutricut/presentation/widgets/sync_status_badge.dart';
 
@@ -109,6 +108,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  Future<void> _handleReviewConfirmResult(
+    ReviewConfirmResult confirmed, {
+    required String loggedSuccessMessage,
+  }) async {
+    if (confirmed.saveToCatalogOnly) {
+      final savedCount = await ref
+          .read(dailyLogsProvider.notifier)
+          .saveDraftItemsToCatalogOnly(confirmed.items);
+      if (mounted && savedCount > 0) {
+        AppSnackBar.show(
+          context,
+          savedCount == 1
+              ? 'Salvo em Meus Alimentos'
+              : '$savedCount itens salvos em Meus Alimentos',
+        );
+      }
+      return;
+    }
+
+    await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+          items: confirmed.items,
+          mealType: confirmed.mealType,
+          saveNewCustomFoods: confirmed.saveCustomFoods,
+        );
+    if (mounted) {
+      AppSnackBar.show(context, loggedSuccessMessage);
+    }
+  }
+
   Future<void> _submitAudioToGemini({
     required Uint8List bytes,
     required String mimeType,
@@ -146,17 +174,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
 
       if (confirmed != null && mounted) {
-        await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-              items: confirmed.items,
-              mealType: confirmed.mealType,
-              saveNewCustomFoods: confirmed.saveCustomFoods,
-            );
-        if (mounted) {
-          AppSnackBar.show(
-            context,
-            '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
-          );
-        }
+        await _handleReviewConfirmResult(
+          confirmed,
+          loggedSuccessMessage:
+              '${confirmed.items.length} item(ns) registrados em ${confirmed.mealType.label}!',
+        );
       }
     } catch (e) {
       final isDomainValidation =
@@ -399,45 +421,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               imageBytes: bytes,
               mimeType: mimeType,
               model: settings.geminiModel,
+              barcode: initialBarcode,
             );
         ref.read(pendingAiInputProvider.notifier).clear();
         if (!mounted) return;
         Navigator.of(context, rootNavigator: true).pop();
 
-        final savedResult = await NutritionLabelEditorSheet.show(
-          context,
-          prefilled: ocr,
-          initialBarcode: initialBarcode,
+        final draft = ocr.toDraftMealItem(
+          tempId: const Uuid().v4(),
+          barcodeOverride: initialBarcode,
         );
-        if (savedResult != null && mounted) {
-          await ref.read(foodRepositoryProvider).saveFood(savedResult.food);
-          unawaited(
-            ref.read(syncControllerProvider.notifier).triggerBackgroundPush(),
+        final barcodeSuffix =
+            (draft.barcode != null && draft.barcode!.isNotEmpty)
+                ? ' • EAN ${draft.barcode}'
+                : '';
+        final confirmed = await ReviewItemsSheet.show(
+          context,
+          items: [draft],
+          mealType: AppDateUtils.suggestMealTypeForTime(),
+          headerBadgeText: 'Rótulo OCR',
+          transcriptOrSummary:
+              'Tabela nutricional extraída por 100g$barcodeSuffix. Salve na base ou registre no diário.',
+        );
+
+        if (confirmed != null && mounted) {
+          await _handleReviewConfirmResult(
+            confirmed,
+            loggedSuccessMessage:
+                '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
           );
-          if (savedResult.logImmediately && mounted) {
-            final draft = DraftMealItem.fromFoodItem(
-              savedResult.food,
-              tempId: const Uuid().v4(),
-              source: 'vision_ai',
-            );
-            final confirmed = await ReviewItemsSheet.show(
-              context,
-              items: [draft],
-              mealType: AppDateUtils.suggestMealTypeForTime(),
-              headerBadgeText: 'Rótulo OCR',
-            );
-            if (confirmed != null && mounted) {
-              await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-                    items: confirmed.items,
-                    mealType: confirmed.mealType,
-                  );
-            }
-          } else if (mounted) {
-            AppSnackBar.show(
-              context,
-              '${savedResult.food.name} cadastrado na sua base local!',
-            );
-          }
         }
       } else {
         final parsed = await ref.read(geminiServiceProvider).parseDishPhoto(
@@ -459,17 +471,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         );
 
         if (confirmed != null && mounted) {
-          await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-                items: confirmed.items,
-                mealType: confirmed.mealType,
-                saveNewCustomFoods: confirmed.saveCustomFoods,
-              );
-          if (mounted) {
-            AppSnackBar.show(
-              context,
-              'Refeição registrada em ${confirmed.mealType.label}!',
-            );
-          }
+          await _handleReviewConfirmResult(
+            confirmed,
+            loggedSuccessMessage:
+                'Refeição registrada em ${confirmed.mealType.label}!',
+          );
         }
       }
     } catch (e) {
@@ -478,7 +484,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (isDomainValidation) {
         ref.read(pendingAiInputProvider.notifier).clear();
       } else {
-        // Preserve captured photo bytes so user can retry in 1 tap on 503/offline
+        // Preserve captured photo bytes (and any scanned barcode) so user can
+        // retry in 1 tap on 503/offline without losing EAN linkage.
         ref.read(pendingAiInputProvider.notifier).preserve(
               PendingAiInput(
                 kind: isLabelMode
@@ -486,6 +493,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     : PendingAiInputKind.dishPhoto,
                 bytes: bytes,
                 mimeType: mimeType,
+                initialBarcode: initialBarcode,
                 errorMessage: e is AppException ? e.message : e.toString(),
                 failedAt: DateTime.now(),
               ),
@@ -575,6 +583,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               bytes: pending.bytes!,
               mimeType: pending.mimeType ?? 'image/jpeg',
               isLabelMode: true,
+              initialBarcode: pending.initialBarcode,
             );
           }
         case PendingAiInputKind.text:
@@ -637,17 +646,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
 
       if (confirmed != null && mounted) {
-        await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-              items: confirmed.items,
-              mealType: confirmed.mealType,
-              saveNewCustomFoods: confirmed.saveCustomFoods,
-            );
-        if (mounted) {
-          AppSnackBar.show(
-            context,
-            '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
-          );
-        }
+        await _handleReviewConfirmResult(
+          confirmed,
+          loggedSuccessMessage:
+              '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
+        );
       }
     } finally {
       _setInFlight(false);
