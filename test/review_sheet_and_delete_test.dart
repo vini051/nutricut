@@ -231,4 +231,44 @@ void main() {
     expect(find.byKey(const Key('source_badge_AI_ESTIMATE')), findsOneWidget);
     expect(find.text('Estimativa IA'), findsOneWidget);
   });
+
+  testWidgets('horizontal meal chips auto-scroll to pre-selected Ceia on open and recenter on manual selection', (tester) async {
+    // Narrow mobile viewport (360dp wide) so Jantar/Ceia would overflow right edge without auto-scroll
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme(),
+        home: Scaffold(
+          body: ReviewItemsSheet(
+            initialItems: [sampleChicken(grams: 120)],
+            initialMealType: MealType.supper,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final scrollFinder = find.byKey(const Key('review_meal_chips_scroll'));
+    final scrollRect = tester.getRect(scrollFinder);
+    final ceiaRect = tester.getRect(find.text('Ceia'));
+
+    // Pre-selected "Ceia" must have auto-scrolled fully inside the visible viewport
+    expect(ceiaRect.left, greaterThanOrEqualTo(scrollRect.left));
+    expect(ceiaRect.right, lessThanOrEqualTo(scrollRect.right));
+
+    // Tap "Lanche" manually -> must animate and stay fully visible & centered
+    final lancheFinder = find.text('Lanche');
+    await tester.tap(lancheFinder);
+    await tester.pumpAndSettle();
+
+    final lancheRect = tester.getRect(lancheFinder);
+    expect(lancheRect.left, greaterThanOrEqualTo(scrollRect.left));
+    expect(lancheRect.right, lessThanOrEqualTo(scrollRect.right));
+  });
 }

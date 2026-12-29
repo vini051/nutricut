@@ -75,6 +75,7 @@ class ReviewItemsSheet extends StatefulWidget {
 class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   late List<DraftMealItem> _items;
   late MealType _selectedMealType;
+  late final Map<MealType, GlobalKey> _mealChipKeys;
   bool _saveCustomFoods = false;
 
   @override
@@ -82,8 +83,24 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
     super.initState();
     _items = List<DraftMealItem>.from(widget.initialItems);
     _selectedMealType = widget.initialMealType;
+    _mealChipKeys = {for (final type in MealType.values) type: GlobalKey()};
     _saveCustomFoods = _items.any(
       (i) => i.source == 'barcode' && i.canSaveAsCustomFood,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToSelectedMeal();
+    });
+  }
+
+  void _scrollToSelectedMeal() {
+    if (!mounted) return;
+    final keyContext = _mealChipKeys[_selectedMealType]?.currentContext;
+    if (keyContext == null) return;
+    Scrollable.ensureVisible(
+      keyContext,
+      alignment: 0.5,
+      duration: const Duration(milliseconds: 250),
+      curve: Curves.easeOutCubic,
     );
   }
 
@@ -180,7 +197,10 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text(
                                 widget.isEditingExisting
@@ -193,8 +213,7 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                   color: scheme.onSurface,
                                 ),
                               ),
-                              if (widget.headerBadgeText != null) ...[
-                                const SizedBox(width: 8),
+                              if (widget.headerBadgeText != null)
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 8,
@@ -213,7 +232,6 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                     ),
                                   ),
                                 ),
-                              ],
                             ],
                           ),
                           const SizedBox(height: 2),
@@ -304,12 +322,16 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     ),
                     const SizedBox(height: 8),
                     SingleChildScrollView(
+                      key: const Key('review_meal_chips_scroll'),
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: MealType.values.map((type) {
                           final selected = type == _selectedMealType;
                           return Padding(
-                            padding: const EdgeInsets.only(right: 8),
+                            key: _mealChipKeys[type],
+                            padding: EdgeInsets.only(
+                              right: type == MealType.values.last ? 0 : 8,
+                            ),
                             child: ChoiceChip(
                               selected: selected,
                               avatar: Icon(
@@ -323,6 +345,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                               onSelected: (_) {
                                 AppHaptics.selection();
                                 setState(() => _selectedMealType = type);
+                                WidgetsBinding.instance.addPostFrameCallback((_) {
+                                  _scrollToSelectedMeal();
+                                });
                               },
                             ),
                           );
