@@ -13,16 +13,17 @@ class PermissionService {
   static Future<bool> ensureMicrophonePermission(BuildContext context) async {
     if (!_supportsRuntimePermissions) return true;
     final status = await Permission.microphone.request();
-    if (status.isGranted) return true;
+    if (status.isGranted || status.isLimited) return true;
 
+    final blocked = status.isPermanentlyDenied || status.isRestricted;
     if (context.mounted) {
       await _showPermissionDialog(
         context,
         title: 'Permissão de Microfone',
-        body: status.isPermanentlyDenied
+        body: blocked
             ? 'O acesso ao microfone foi bloqueado permanentemente. Habilite-o nas configurações do sistema para registrar refeições por voz.'
             : 'Precisamos do microfone para ouvir sua refeição e calcular os macros automaticamente com IA.',
-        permanentlyDenied: status.isPermanentlyDenied,
+        permanentlyDenied: blocked,
       );
     }
     return false;
@@ -31,16 +32,17 @@ class PermissionService {
   static Future<bool> ensureCameraPermission(BuildContext context) async {
     if (!_supportsRuntimePermissions) return true;
     final status = await Permission.camera.request();
-    if (status.isGranted) return true;
+    if (status.isGranted || status.isLimited) return true;
 
+    final blocked = status.isPermanentlyDenied || status.isRestricted;
     if (context.mounted) {
       await _showPermissionDialog(
         context,
         title: 'Permissão de Câmera',
-        body: status.isPermanentlyDenied
+        body: blocked
             ? 'O acesso à câmera foi bloqueado permanentemente. Habilite-o nas configurações do sistema para fotografar pratos, rótulos ou códigos de barras.'
             : 'Precisamos da câmera para fotografar pratos, ler tabelas nutricionais e escanear códigos de barras.',
-        permanentlyDenied: status.isPermanentlyDenied,
+        permanentlyDenied: blocked,
       );
     }
     return false;

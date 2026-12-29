@@ -59,6 +59,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   Future<void> _startRecording() async {
     try {
       final hasPermission = await _recorder.hasPermission();
+      if (!mounted) return;
       if (!hasPermission) {
         setState(() {
           _error = 'Permissão de microfone negada.';
@@ -67,6 +68,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
       }
 
       final tempDir = await getTemporaryDirectory();
+      if (!mounted) return;
       final timestamp = DateTime.now().millisecondsSinceEpoch;
       final path = p.join(tempDir.path, 'nutricut_voice_$timestamp.m4a');
 
@@ -80,15 +82,26 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
         path: path,
       );
 
+      if (!mounted) {
+        try {
+          await _recorder.stop();
+          final f = File(path);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+        return;
+      }
+
       _filePath = path;
       await AppHaptics.medium();
+      if (!mounted) return;
 
       _ampSub = _recorder
           .onAmplitudeChanged(const Duration(milliseconds: 80))
           .listen((amp) {
         if (!mounted) return;
         // Convert dBFS (-55..0) into normalized bar height (0.12..1.0)
-        final normalized = ((amp.current + 55) / 55).clamp(0.12, 1.0);
+        final current = amp.current.isFinite ? amp.current : -55.0;
+        final normalized = ((current + 55) / 55).clamp(0.12, 1.0);
         setState(() {
           _waveform.removeAt(0);
           _waveform.add(normalized);
@@ -121,6 +134,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   Future<void> _cancelRecording() async {
     _timer?.cancel();
     await _ampSub?.cancel();
+    _ampSub = null;
     try {
       if (_isRecording) {
         await _recorder.stop();
@@ -130,6 +144,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
         if (await f.exists()) await f.delete();
       }
     } catch (_) {}
+    _isRecording = false;
     await AppHaptics.light();
     if (mounted) Navigator.of(context).pop(null);
   }
@@ -139,9 +154,11 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
     setState(() => _isFinalizing = true);
     _timer?.cancel();
     await _ampSub?.cancel();
+    _ampSub = null;
 
     try {
       final path = await _recorder.stop();
+      _isRecording = false;
       await AppHaptics.confirm();
       final effectivePath = path ?? _filePath;
       if (effectivePath == null) {
@@ -184,6 +201,10 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   void dispose() {
     _timer?.cancel();
     _ampSub?.cancel();
+    _ampSub = null;
+    if (_isRecording) {
+      unawaited(_recorder.stop().catchError((_) => null));
+    }
     _recorder.dispose();
     super.dispose();
   }

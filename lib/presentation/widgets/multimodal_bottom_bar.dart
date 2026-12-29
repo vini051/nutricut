@@ -11,6 +11,7 @@ class MultimodalBottomBar extends StatelessWidget {
   final VoidCallback onBarcodeTap;
   final VoidCallback onSearchTap;
   final VoidCallback onFavoritesTap;
+  final bool enabled;
 
   const MultimodalBottomBar({
     super.key,
@@ -19,6 +20,7 @@ class MultimodalBottomBar extends StatelessWidget {
     required this.onBarcodeTap,
     required this.onSearchTap,
     required this.onFavoritesTap,
+    this.enabled = true,
   });
 
   @override
@@ -29,105 +31,114 @@ class MultimodalBottomBar extends StatelessWidget {
 
     return SafeArea(
       top: false,
-      child: Container(
-        margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF1A1E24) : Colors.white,
-          borderRadius: BorderRadius.circular(26),
-          border: Border.all(
-            color: scheme.outline.withValues(alpha: 0.9),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.10),
-              blurRadius: 20,
-              offset: const Offset(0, 8),
-            ),
-          ],
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
-          children: [
-            _DockShortcut(
-              icon: Icons.camera_alt_outlined,
-              label: 'Câmera',
-              onTap: () {
-                AppHaptics.selection();
-                onCameraTap();
-              },
-            ),
-            _DockShortcut(
-              icon: Icons.qr_code_scanner_rounded,
-              label: 'Código',
-              onTap: () {
-                AppHaptics.selection();
-                onBarcodeTap();
-              },
-            ),
-            // Prominent central voice button (supports tap & long-press)
-            GestureDetector(
-              onLongPressStart: (_) {
-                AppHaptics.medium();
-                onVoiceTap();
-              },
-              onTap: () {
-                AppHaptics.medium();
-                onVoiceTap();
-              },
-              child: Container(
-                height: 54,
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [AppTheme.emerald, Color(0xFF059669)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(20),
-                  boxShadow: [
-                    BoxShadow(
-                      color: AppTheme.emerald.withValues(alpha: 0.38),
-                      blurRadius: 14,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.mic_rounded, color: Colors.white, size: 24),
-                    SizedBox(width: 6),
-                    Text(
-                      'Falar',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 14.5,
-                        letterSpacing: -0.2,
-                      ),
-                    ),
-                  ],
-                ),
+      child: AbsorbPointer(
+        absorbing: !enabled,
+        child: AnimatedOpacity(
+          duration: const Duration(milliseconds: 150),
+          opacity: enabled ? 1.0 : 0.65,
+          child: Container(
+            margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1A1E24) : Colors.white,
+              borderRadius: BorderRadius.circular(26),
+              border: Border.all(
+                color: scheme.outline.withValues(alpha: 0.9),
               ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.10),
+                  blurRadius: 20,
+                  offset: const Offset(0, 8),
+                ),
+              ],
             ),
-            _DockShortcut(
-              icon: Icons.search_rounded,
-              label: 'Buscar',
-              onTap: () {
-                AppHaptics.selection();
-                onSearchTap();
-              },
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _DockShortcut(
+                  icon: Icons.camera_alt_outlined,
+                  label: 'Câmera',
+                  onTap: () {
+                    AppHaptics.selection();
+                    onCameraTap();
+                  },
+                ),
+                _DockShortcut(
+                  icon: Icons.qr_code_scanner_rounded,
+                  label: 'Código',
+                  onTap: () {
+                    AppHaptics.selection();
+                    onBarcodeTap();
+                  },
+                ),
+                // Prominent central voice button (supports tap & long-press)
+                GestureDetector(
+                  onLongPressStart: (_) {
+                    if (!enabled) return;
+                    AppHaptics.medium();
+                    onVoiceTap();
+                  },
+                  onTap: () {
+                    if (!enabled) return;
+                    AppHaptics.medium();
+                    onVoiceTap();
+                  },
+                  child: Container(
+                    height: 54,
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [AppTheme.emerald, Color(0xFF059669)],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
+                      borderRadius: BorderRadius.circular(20),
+                      boxShadow: [
+                        BoxShadow(
+                          color: AppTheme.emerald.withValues(alpha: 0.38),
+                          blurRadius: 14,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.mic_rounded, color: Colors.white, size: 24),
+                        SizedBox(width: 6),
+                        Text(
+                          'Falar',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 14.5,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                _DockShortcut(
+                  icon: Icons.search_rounded,
+                  label: 'Buscar',
+                  onTap: () {
+                    AppHaptics.selection();
+                    onSearchTap();
+                  },
+                ),
+                _DockShortcut(
+                  icon: Icons.bookmark_outline_rounded,
+                  label: 'Favoritos',
+                  onTap: () {
+                    AppHaptics.selection();
+                    onFavoritesTap();
+                  },
+                ),
+              ],
             ),
-            _DockShortcut(
-              icon: Icons.bookmark_outline_rounded,
-              label: 'Favoritos',
-              onTap: () {
-                AppHaptics.selection();
-                onFavoritesTap();
-              },
-            ),
-          ],
+          ),
         ),
       ),
     );

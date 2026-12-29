@@ -11,6 +11,7 @@ import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/saved_meal.dart';
+import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
@@ -18,7 +19,9 @@ import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 
 /// Manual Search & Favorites screen:
 /// - Tab 1: Instant debounced accent-insensitive SQLite search (TACO + Custom foods)
-///   + Layer 3 Gemini free-text estimation fallback + "+ Novo Alimento"
+///   with quick `Todos / TACO / Meus` filter, recently-logged prioritization when
+///   empty, pure lexical relevance ranking when typed, CRUD (Edit/Delete with
+///   tombstones) on custom foods, and resilient Gemini free-text estimation.
 /// - Tab 2: "Pratos Favoritos" for 1-tap meal logging
 class ManualSearchScreen extends ConsumerStatefulWidget {
   final MealType? defaultMealType;
@@ -55,7 +58,12 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   final TextEditingController _searchCtrl = TextEditingController();
   Timer? _debounce;
   List<FoodItem> _results = const [];
+  Set<String> _recentIds = const {};
+  FoodSourceFilter _sourceFilter = FoodSourceFilter.all;
   bool _loading = true;
+  bool _isEstimatingAi = false;
+  String? _failedAiQuery;
+  String? _failedAiError;
   String _query = '';
 
   @override
@@ -78,19 +86,45 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   }
 
   void _onSearchChanged(String value) {
-    _query = value;
+    setState(() {
+      _query = value;
+      if (_failedAiQuery != null && value.trim() != _failedAiQuery) {
+        _failedAiQuery = null;
+        _failedAiError = null;
+      }
+    });
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 180), () {
       _runSearch(value);
     });
   }
 
+  void _onFilterChanged(FoodSourceFilter filter) {
+    if (_sourceFilter == filter) return;
+    AppHaptics.selection();
+    setState(() => _sourceFilter = filter);
+    _runSearch(_query);
+  }
+
   Future<void> _runSearch(String query) async {
     if (mounted) setState(() => _loading = true);
-    final items = await ref.read(foodRepositoryProvider).searchFoods(query);
+    final foodRepo = ref.read(foodRepositoryProvider);
+    final items = await foodRepo.searchFoods(
+      query,
+      filter: _sourceFilter,
+    );
+    Set<String> recentIds = const {};
+    if (query.trim().isEmpty) {
+      final recent = await foodRepo.getRecentlyLoggedFoods(
+        limit: 12,
+        filter: _sourceFilter,
+      );
+      recentIds = {for (final r in recent) r.id};
+    }
     if (mounted) {
       setState(() {
         _results = items;
+        _recentIds = recentIds;
         _loading = false;
       });
     }
@@ -122,7 +156,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       if (mounted) {
         AppSnackBar.show(
           context,
-          '${food.name} registrado em ${confirmed.mealType.label}!',
+          '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
         );
         Navigator.of(context).pop();
       }
@@ -131,16 +165,25 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
 
   Future<void> _estimateWithGemini(String freeText) async {
     final text = freeText.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _isEstimatingAi) return;
+
+    setState(() {
+      _isEstimatingAi = true;
+      _failedAiQuery = null;
+      _failedAiError = null;
+    });
 
     final settings = await ref.read(settingsProvider.future);
-    if (!mounted) return;
+    if (!mounted) {
+      _isEstimatingAi = false;
+      return;
+    }
 
     unawaited(
       AiProcessingDialog.show(
         context,
         title: 'Estimando com Gemini...',
-        subtitle: 'Calculando macros de "$text" via TACO/USDA',
+        subtitle: 'Consultando base local e calculando macros de "$text"',
       ),
     );
 
@@ -180,6 +223,10 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     } on AppException catch (e) {
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
+        setState(() {
+          _failedAiQuery = text;
+          _failedAiError = e.message;
+        });
         AppSnackBar.showError(
           context,
           e.details != null ? '${e.message} ${e.details}' : e.message,
@@ -188,7 +235,17 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     } catch (e) {
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
+        setState(() {
+          _failedAiQuery = text;
+          _failedAiError = 'Erro na estimativa IA: $e';
+        });
         AppSnackBar.showError(context, 'Erro na estimativa IA: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isEstimatingAi = false);
+      } else {
+        _isEstimatingAi = false;
       }
     }
   }
@@ -208,8 +265,63 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     }
   }
 
+  Future<void> _editCustomFood(FoodItem food) async {
+    final res = await NutritionLabelEditorSheet.show(
+      context,
+      existingFood: food,
+    );
+    if (res == null || !mounted) return;
+
+    await ref.read(foodRepositoryProvider).saveFood(res.food);
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+    await _runSearch(_query);
+
+    if (mounted) {
+      AppSnackBar.show(context, '"${res.food.name}" atualizado!');
+    }
+  }
+
+  Future<void> _deleteCustomFood(FoodItem food) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Excluir alimento personalizado?'),
+        content: Text(
+          'Remover "${food.displayName}" da sua base pessoal?\n\n'
+          'Os registros antigos no diário permanecem preservados e a exclusão será sincronizada com o GitHub.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.coral,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Excluir'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    await AppHaptics.medium();
+    await ref.read(foodRepositoryProvider).softDeleteFood(food.id);
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+    await _runSearch(_query);
+
+    if (mounted) {
+      AppSnackBar.show(context, '"${food.name}" excluído da base pessoal');
+    }
+  }
+
   Future<void> _quickLogFavorite(SavedMeal meal) async {
     await AppHaptics.confirm();
+    if (!mounted) return;
     final targetMeal = widget.defaultMealType ?? meal.defaultMealType;
     await ref
         .read(dailyLogsProvider.notifier)
@@ -249,12 +361,13 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       body: TabBarView(
         controller: _tabController,
         children: [
-          // TAB 1: Debounced Local Search + Gemini Fallback
+          // TAB 1: Debounced Local Search + Filter + CRUD + Gemini Fallback
           Column(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
                 child: TextField(
+                  key: const Key('manual_search_field'),
                   controller: _searchCtrl,
                   autofocus: widget.initialTabIndex == 0,
                   textInputAction: TextInputAction.search,
@@ -274,50 +387,149 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
                   ),
                 ),
               ),
+              // Quick source filter chips (Todos / TACO / Meus)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Row(
+                  children: [
+                    _SourceFilterChip(
+                      key: const Key('search_filter_all'),
+                      label: 'Todos',
+                      selected: _sourceFilter == FoodSourceFilter.all,
+                      onTap: () => _onFilterChanged(FoodSourceFilter.all),
+                    ),
+                    const SizedBox(width: 8),
+                    _SourceFilterChip(
+                      key: const Key('search_filter_taco'),
+                      label: 'TACO',
+                      selected: _sourceFilter == FoodSourceFilter.taco,
+                      onTap: () => _onFilterChanged(FoodSourceFilter.taco),
+                    ),
+                    const SizedBox(width: 8),
+                    _SourceFilterChip(
+                      key: const Key('search_filter_custom'),
+                      label: 'Meus',
+                      selected: _sourceFilter == FoodSourceFilter.custom,
+                      onTap: () => _onFilterChanged(FoodSourceFilter.custom),
+                    ),
+                  ],
+                ),
+              ),
+              // Preserved-text 1-tap retry banner after AI failure (e.g. HTTP 503)
+              if (_failedAiQuery != null && _failedAiError != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: Container(
+                    key: const Key('manual_search_ai_retry_banner'),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.coral.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: AppTheme.coral.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.cloud_off_rounded,
+                          size: 18,
+                          color: AppTheme.coral,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _failedAiError!,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              Text(
+                                '"$_failedAiQuery" preservado',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                          ),
+                          onPressed: _isEstimatingAi
+                              ? null
+                              : () => _estimateWithGemini(_failedAiQuery!),
+                          child: const Text('Tentar novamente'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               if (_query.trim().length >= 3)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                   child: InkWell(
                     borderRadius: BorderRadius.circular(14),
-                    onTap: () => _estimateWithGemini(_query),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 11,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppTheme.emerald.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: AppTheme.emerald.withValues(alpha: 0.35),
+                    onTap: _isEstimatingAi
+                        ? null
+                        : () => _estimateWithGemini(_query),
+                    child: Opacity(
+                      opacity: _isEstimatingAi ? 0.55 : 1.0,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
                         ),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 18,
-                            color: AppTheme.emerald,
+                        decoration: BoxDecoration(
+                          color: AppTheme.emerald.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: AppTheme.emerald.withValues(alpha: 0.35),
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              'Estimar "${_query.trim()}" com IA Gemini',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.emerald,
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.auto_awesome_rounded,
+                              size: 18,
+                              color: AppTheme.emerald,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                _isEstimatingAi
+                                    ? 'Estimando "${_query.trim()}"...'
+                                    : 'Estimar "${_query.trim()}" com IA Gemini',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.emerald,
+                                ),
                               ),
                             ),
-                          ),
-                          const Icon(
-                            Icons.arrow_forward_ios_rounded,
-                            size: 14,
-                            color: AppTheme.emerald,
-                          ),
-                        ],
+                            const Icon(
+                              Icons.arrow_forward_ios_rounded,
+                              size: 14,
+                              color: AppTheme.emerald,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -339,7 +551,9 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
                                   ),
                                   const SizedBox(height: 12),
                                   Text(
-                                    'Nenhum item encontrado na base local.',
+                                    _sourceFilter == FoodSourceFilter.custom
+                                        ? 'Nenhum alimento personalizado encontrado.'
+                                        : 'Nenhum item encontrado na base local.',
                                     style: TextStyle(
                                       fontSize: 15,
                                       fontWeight: FontWeight.w700,
@@ -366,9 +580,19 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
                                 const SizedBox(height: 8),
                             itemBuilder: (context, idx) {
                               final food = _results[idx];
+                              final isCustom = food.source != FoodSource.taco;
                               return _FoodSearchTile(
                                 food: food,
+                                isRecent:
+                                    _query.trim().isEmpty &&
+                                    _recentIds.contains(food.id),
                                 onTap: () => _selectFood(food),
+                                onEdit: isCustom
+                                    ? () => _editCustomFood(food)
+                                    : null,
+                                onDelete: isCustom
+                                    ? () => _deleteCustomFood(food)
+                                    : null,
                               );
                             },
                           ),
@@ -508,11 +732,46 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   }
 }
 
-class _FoodSearchTile extends StatelessWidget {
-  final FoodItem food;
+class _SourceFilterChip extends StatelessWidget {
+  final String label;
+  final bool selected;
   final VoidCallback onTap;
 
-  const _FoodSearchTile({required this.food, required this.onTap});
+  const _SourceFilterChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+      ),
+      selected: selected,
+      visualDensity: VisualDensity.compact,
+      onSelected: (_) => onTap(),
+    );
+  }
+}
+
+class _FoodSearchTile extends StatelessWidget {
+  final FoodItem food;
+  final bool isRecent;
+  final VoidCallback onTap;
+  final VoidCallback? onEdit;
+  final VoidCallback? onDelete;
+
+  const _FoodSearchTile({
+    required this.food,
+    this.isRecent = false,
+    required this.onTap,
+    this.onEdit,
+    this.onDelete,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -524,7 +783,7 @@ class _FoodSearchTile extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
           child: Row(
             children: [
               Expanded(
@@ -558,7 +817,7 @@ class _FoodSearchTile extends StatelessWidget {
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            food.source.label,
+                            isCustom ? 'Personalizado' : food.source.label,
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w700,
@@ -568,6 +827,27 @@ class _FoodSearchTile extends StatelessWidget {
                             ),
                           ),
                         ),
+                        if (isRecent) ...[
+                          const SizedBox(width: 4),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppTheme.emerald.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: const Text(
+                              'Recente',
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.emerald,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                     const SizedBox(height: 3),
@@ -592,7 +872,7 @@ class _FoodSearchTile extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -615,6 +895,53 @@ class _FoodSearchTile extends StatelessWidget {
                   ),
                 ],
               ),
+              if (isCustom && (onEdit != null || onDelete != null))
+                PopupMenuButton<String>(
+                  key: Key('custom_food_menu_${food.id}'),
+                  tooltip: 'Opções do alimento personalizado',
+                  padding: EdgeInsets.zero,
+                  icon: Icon(
+                    Icons.more_vert_rounded,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onSelected: (value) {
+                    if (value == 'edit') {
+                      onEdit?.call();
+                    } else if (value == 'delete') {
+                      onDelete?.call();
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'edit',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.edit_outlined, size: 19),
+                        title: Text('Editar'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 19,
+                          color: AppTheme.coral,
+                        ),
+                        title: Text(
+                          'Excluir',
+                          style: TextStyle(color: AppTheme.coral),
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                const SizedBox(width: 6),
             ],
           ),
         ),

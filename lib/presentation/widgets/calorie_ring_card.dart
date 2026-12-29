@@ -24,10 +24,15 @@ class CalorieRingCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
 
-    final goalKcal = settings.dailyKcalGoal.toDouble();
-    final consumedKcal = totals.kcal;
+    double safeFinite(double v) => v.isFinite && v >= 0 ? v : 0.0;
+
+    final goalKcal = settings.dailyKcalGoal > 0
+        ? settings.dailyKcalGoal.toDouble()
+        : 0.0;
+    final consumedKcal = safeFinite(totals.kcal);
     final remainingKcal = goalKcal - consumedKcal;
-    final kcalRatio = goalKcal > 0 ? (consumedKcal / goalKcal) : 0.0;
+    final rawRatio = goalKcal > 0 ? (consumedKcal / goalKcal) : 0.0;
+    final kcalRatio = rawRatio.isFinite && rawRatio >= 0 ? rawRatio : 0.0;
     final isOverKcal = remainingKcal < 0;
     final isNearLimit = !isOverKcal && kcalRatio >= 0.92;
 
@@ -35,9 +40,9 @@ class CalorieRingCard extends StatelessWidget {
         ? AppTheme.coral
         : (isNearLimit ? AppTheme.amber : AppTheme.emerald);
 
-    final proteinGoal = settings.proteinGoalGrams;
-    final carbsGoal = settings.carbsGoalGrams;
-    final fatGoal = settings.fatGoalGrams;
+    final proteinGoal = safeFinite(settings.proteinGoalGrams);
+    final carbsGoal = safeFinite(settings.carbsGoalGrams);
+    final fatGoal = safeFinite(settings.fatGoalGrams);
 
     return Card(
       child: Padding(

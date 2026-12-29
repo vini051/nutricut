@@ -133,8 +133,8 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
         ],
       ),
     );
-    ctrl.dispose();
-    if (entered != null && entered.trim().isNotEmpty) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
+    if (mounted && entered != null && entered.trim().isNotEmpty) {
       await _handleBarcode(entered);
     }
   }
