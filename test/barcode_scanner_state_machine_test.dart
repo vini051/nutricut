@@ -5,11 +5,13 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
+import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 
 class _InMemoryBarcodeFoodRepo implements FoodRepository {
   final List<FoodItem> savedFoods = [];
@@ -65,6 +67,12 @@ class _InMemoryBarcodeFoodRepo implements FoodRepository {
 
   @override
   Future<void> upsertMany(List<FoodItem> foods) async {}
+
+  @override
+  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {}
+
+  @override
+  Future<void> hardDeleteByIds(List<String> ids) async {}
 }
 
 class _NoOpSyncController extends SyncController {
@@ -244,6 +252,265 @@ void main() {
         expect(outcome, isNotNull);
         expect(outcome!.action, BarcodeScanAction.scanLabelWithAi);
         expect(outcome!.barcode, '7894444555566');
+      },
+    );
+  });
+
+  group('Prompt Cirúrgico — pickerMode, barcode passthrough & + Novo shortcuts', () {
+    testWidgets(
+      'BarcodeScannerScreen(pickerMode: true) returns notFoundBarcode carrying EAN directly',
+      (tester) async {
+        final fakeRepo = _InMemoryBarcodeFoodRepo();
+        final offMock = OpenFoodFactsService(
+          client: MockClient((_) async => http.Response('{"status": 0}', 200)),
+        );
+
+        void Function(String)? emitBarcode;
+        BarcodeScanOutcome? pickerOutcome;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              foodRepositoryProvider.overrideWithValue(fakeRepo),
+              openFoodFactsServiceProvider.overrideWithValue(offMock),
+              syncControllerProvider.overrideWith(_NoOpSyncController.new),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.darkTheme(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => Center(
+                    child: FilledButton(
+                      onPressed: () async {
+                        pickerOutcome = await Navigator.of(context)
+                            .push<BarcodeScanOutcome>(
+                          MaterialPageRoute(
+                            builder: (_) => BarcodeScannerScreen(
+                              pickerMode: true,
+                              scannerViewBuilder: (_, onDetected) {
+                                emitBarcode = onDetected;
+                                return const SizedBox.expand();
+                              },
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Picker'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Picker'));
+        await tester.pumpAndSettle();
+        emitBarcode!('7891112223334');
+        await tester.pumpAndSettle();
+
+        expect(pickerOutcome, isNotNull);
+        expect(pickerOutcome!.action, BarcodeScanAction.notFoundBarcode);
+        expect(pickerOutcome!.barcode, '7891112223334');
+      },
+    );
+
+    testWidgets(
+      'NutritionLabelEditorSheet Escanear código populates name, barcode, and macros when found',
+      (tester) async {
+        final scannedFood = FoodItem(
+          id: 'off_7891000100103',
+          name: 'Whey Concentrado Baunilha',
+          brand: 'Growth',
+          category: 'Suplementos',
+          barcode: '7891000100103',
+          source: FoodSource.openFoodFacts,
+          kcalPer100g: 400,
+          proteinPer100g: 80,
+          carbsPer100g: 10,
+          fatPer100g: 4.5,
+          fiberPer100g: 1.0,
+          defaultServingG: 30,
+          defaultServingLabel: '1 scoop (30g)',
+          updatedAt: DateTime.utc(2026, 12, 29),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              theme: AppTheme.darkTheme(),
+              home: Scaffold(
+                body: NutritionLabelEditorSheet(
+                  onScanBarcodeOverride: (_) async =>
+                      BarcodeScanOutcome.found(scannedFood),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const Key('label_editor_scan_barcode_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_name_field')),
+              )
+              .controller
+              ?.text,
+          'Whey Concentrado Baunilha',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_barcode_field')),
+              )
+              .controller
+              ?.text,
+          '7891000100103',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_kcal_field')),
+              )
+              .controller
+              ?.text,
+          '400.0',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_protein_field')),
+              )
+              .controller
+              ?.text,
+          '80.0',
+        );
+        expect(
+          find.byKey(const Key('label_editor_assist_notice')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'NutritionLabelEditorSheet scanner not-found fills barcode and subsequent Ler rótulo (IA) fills macros while preserving that barcode',
+      (tester) async {
+        String? receivedBarcodeInOcr;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              theme: AppTheme.darkTheme(),
+              home: Scaffold(
+                body: NutritionLabelEditorSheet(
+                  onScanBarcodeOverride: (_) async =>
+                      const BarcodeScanOutcome.notFound('7899876543210'),
+                  onReadLabelWithAiOverride: (_, {currentBarcode}) async {
+                    receivedBarcodeInOcr = currentBarcode;
+                    return const NutritionLabelOcrResult(
+                      name: 'Pasta de Amendoim Integral',
+                      brand: 'PowerOne',
+                      category: 'Pastas',
+                      kcalPer100g: 588,
+                      proteinPer100g: 27.5,
+                      carbsPer100g: 15.0,
+                      fatPer100g: 48.0,
+                      fiberPer100g: 7.5,
+                      servingG: 15,
+                      servingLabel: '1 colher de sopa (15g)',
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Scanner returns notFound -> populates barcode field and shows guidance notice
+        await tester.tap(
+          find.byKey(const Key('label_editor_scan_barcode_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_barcode_field')),
+              )
+              .controller
+              ?.text,
+          '7899876543210',
+        );
+        expect(
+          find.byKey(const Key('label_editor_assist_notice')),
+          findsOneWidget,
+        );
+
+        // 2. Tap "Ler rótulo (IA)" -> populates macros AND strictly preserves barcode!
+        await tester.tap(
+          find.byKey(const Key('label_editor_ocr_label_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(receivedBarcodeInOcr, '7899876543210');
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_name_field')),
+              )
+              .controller
+              ?.text,
+          'Pasta de Amendoim Integral',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_barcode_field')),
+              )
+              .controller
+              ?.text,
+          '7899876543210',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_kcal_field')),
+              )
+              .controller
+              ?.text,
+          '588.0',
+        );
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_protein_field')),
+              )
+              .controller
+              ?.text,
+          '27.5',
+        );
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('label_editor_fat_field')),
+          100,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextFormField>(
+                find.byKey(const Key('label_editor_fat_field')),
+              )
+              .controller
+              ?.text,
+          '48.0',
+        );
       },
     );
   });
