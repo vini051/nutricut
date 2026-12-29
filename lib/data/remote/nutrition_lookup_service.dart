@@ -159,7 +159,7 @@ class NutritionLookupService {
 
     final payload = {
       'selection_strategy':
-          'Compare CUSTOM and TACO candidates semantically by match_score and exact user intent (generic food -> TACO, explicit brand/user product -> CUSTOM); use OPEN_FOOD_FACTS -> WEB_SEARCH -> AI_ESTIMATE only when local candidates do not match.',
+          'Compare CUSTOM and TACO candidates semantically by match_score and user intent (exact CUSTOM for user items, exact TACO for generic foods). When the query names a commercial brand/packaged product absent from CUSTOM, prefer matching OPEN_FOOD_FACTS or WEB_SEARCH candidates over a partial generic TACO fallback; never attach source=TACO to a commercial brand name absent from TACO.',
       'results': results.map((r) => r.toToolJson()).toList(),
     };
 
@@ -223,19 +223,26 @@ class NutritionLookupService {
         )
         .toList();
 
-    final hasStrongLocalMatch = _hasStrongLocalMatch(
+    final hasStrongCustomMatch = _hasStrongLocalMatch(
       profile: profile,
-      scoredLocal: allLocalScored,
+      scoredLocal: customScored,
     );
-    final looksBranded = _looksLikeBrandedProduct(
-      query,
-      customScored: customScored,
-      tacoScored: tacoScored,
+    final hasStrongTacoMatch = _hasStrongLocalMatch(
+      profile: profile,
+      scoredLocal: tacoScored,
     );
+    final hasStrongLocalMatch = hasStrongCustomMatch || hasStrongTacoMatch;
+    final needsExternalBrandLookup = !hasStrongCustomMatch &&
+        _needsExternalBrandCascade(
+          query: query,
+          profile: profile,
+          tacoScored: tacoScored,
+          hasStrongTacoMatch: hasStrongTacoMatch,
+        );
 
-    // Stage 2: Open Food Facts Brasil (<= 3s timeout + strict Atwater gate)
+    // Stage 2: Open Food Facts Brasil (<= 3s timeout + Atwater + category filter)
     final offCandidates = <NutritionLookupCandidate>[];
-    if (!hasStrongLocalMatch || looksBranded) {
+    if (!hasStrongLocalMatch || needsExternalBrandLookup) {
       final offItems = await _openFoodFacts.searchProductsBrazil(
         query,
         pageSize: 3,
@@ -246,33 +253,67 @@ class NutritionLookupService {
           _toCandidate(
             item,
             NutritionDataSource.openFoodFacts,
-            matchScore: 0.75,
+            matchScore: needsExternalBrandLookup ? 0.85 : 0.75,
           ),
         );
       }
     }
 
-    // Stage 3: Verified Web Search Grounding (TBCA/USDA/official) ONLY when
-    // Stages 1 & 2 failed to deliver a reliable match (including OFF timeout/rejection).
+    // Stage 3: Mandatory escalation to Verified Web Search Grounding when
+    // Stages 1 & 2 failed to deliver a reliable match OR when a branded/packaged
+    // product absent from CUSTOM failed OFF (empty, timeout, Atwater, or category mismatch).
     final webCandidates = <NutritionLookupCandidate>[];
     final webSearch = _webSearch;
-    if (webSearch != null && !hasStrongLocalMatch && offCandidates.isEmpty) {
+    if (webSearch != null &&
+        offCandidates.isEmpty &&
+        (!hasStrongLocalMatch || needsExternalBrandLookup)) {
       final grounded = await webSearch.searchNutrition(
         query,
         model: model,
         timeout: _webSearchTimeout,
       );
-      webCandidates.addAll(grounded.take(2));
+      for (final hit in grounded.take(2)) {
+        webCandidates.add(
+          NutritionLookupCandidate(
+            id: hit.id,
+            name: hit.name,
+            brand: hit.brand,
+            barcode: hit.barcode,
+            source: hit.source,
+            matchScore: needsExternalBrandLookup
+                ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
+                : hit.matchScore,
+            kcalPer100g: hit.kcalPer100g,
+            proteinPer100g: hit.proteinPer100g,
+            carbsPer100g: hit.carbsPer100g,
+            fatPer100g: hit.fatPer100g,
+            fiberPer100g: hit.fiberPer100g,
+            defaultServingG: hit.defaultServingG,
+            defaultServingLabel: hit.defaultServingLabel,
+          ),
+        );
+      }
     }
+
+    // When a branded external cascade succeeded (OFF or WEB_SEARCH), present
+    // the brand-matched external hits ahead of partial generic TACO fallbacks.
+    final combinedCandidates = (needsExternalBrandLookup &&
+            (offCandidates.isNotEmpty || webCandidates.isNotEmpty))
+        ? <NutritionLookupCandidate>[
+            ...offCandidates,
+            ...webCandidates,
+            ...localCandidates,
+          ]
+        : <NutritionLookupCandidate>[
+            ...localCandidates,
+            ...offCandidates,
+            ...webCandidates,
+          ];
 
     return NutritionQueryResult(
       query: query,
       localCandidates: localCandidates,
-      candidates: [
-        ...localCandidates,
-        ...offCandidates,
-        ...webCandidates,
-      ],
+      candidates: combinedCandidates,
     );
   }
 
@@ -310,43 +351,49 @@ class NutritionLookupService {
     return true;
   }
 
-  bool _looksLikeBrandedProduct(
-    String query, {
-    required List<ScoredFoodItem> customScored,
+  /// Brand-agnostic heuristic detecting when a query references a commercial
+  /// brand or packaged product absent from `CUSTOM` and not fully covered by
+  /// `TACO` (e.g., extra unmatched brand/product token or packaged category).
+  bool _needsExternalBrandCascade({
+    required String query,
+    required SearchTokenProfile profile,
     required List<ScoredFoodItem> tacoScored,
+    required bool hasStrongTacoMatch,
   }) {
-    // If the user already has a strong CUSTOM match for this exact query, don't
-    // waste external network latency.
-    if (customScored.isNotEmpty &&
-        customScored.first.matchScore >= strongLocalMatchThreshold) {
-      return false;
+    // 1. Structural brand detector (universal, zero hardcoded brand names):
+    //    If the query has >= 2 primary tokens and TACO does not cover every
+    //    primary token (e.g., "<alimento> <marca>"), treat as branded lookup.
+    if (profile.primaryTokens.length >= 2 && !hasStrongTacoMatch) {
+      return true;
     }
+
+    // 2. Generic packaged/industrialized product signals (no brand names)
     final norm = TextNormalizer.normalize(query);
-    const packagedSignals = [
+    const genericPackagedSignals = [
       'zero',
       'light',
+      'diet',
       'fit',
       'whey',
       'protein',
       'proteico',
-      'yopro',
-      'danone',
-      'nestle',
-      'piracanjuba',
-      'italac',
       'barra',
       'biscoito',
       'bolacha',
       'iogurte',
       'achocolatado',
       'refrigerante',
+      'bebida lactea',
     ];
-    final hasSignal = packagedSignals.any((s) => norm.contains(s));
-    if (!hasSignal) return false;
+    final hasPackagedSignal = genericPackagedSignals.any(
+      (s) => norm.contains(s),
+    );
+    if (!hasPackagedSignal) return false;
 
-    // Even for packaged signals, if TACO has an exact >= 0.85 match (e.g., generic "whey concentrado"),
-    // only hit OFF when there are extra unmatched words or brand hints.
-    if (tacoScored.isNotEmpty && tacoScored.first.matchScore >= 0.85) {
+    // If TACO already covers every token with >= 0.85 score, skip external call.
+    if (hasStrongTacoMatch &&
+        tacoScored.isNotEmpty &&
+        tacoScored.first.matchScore >= 0.85) {
       return false;
     }
     return true;

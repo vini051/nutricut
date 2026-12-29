@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
+import 'package:nutricut/core/utils/text_normalizer.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 
 /// Strict nutritional integrity gate for crowdsourced Open Food Facts payloads.
@@ -160,6 +161,92 @@ class OffNutritionValidator {
     }
     return null;
   }
+
+  /// Validates semantic/category adherence between a text search [query] and an
+  /// Open Food Facts candidate so brand-only collisions (same brand, divergent
+  /// food type/category) are rejected and escalate cleanly to `WEB_SEARCH`.
+  static bool matchesQueryCategory({
+    required String query,
+    required String productName,
+    String? brands,
+    List<String> categoriesTags = const [],
+  }) {
+    final queryProfile = TextNormalizer.extractSearchTokens(query);
+    if (queryProfile.isEmpty) return true;
+
+    final brandWords = TextNormalizer.tokenizeStemmedWords(
+      TextNormalizer.normalize(brands ?? ''),
+    );
+    final productNameWords = TextNormalizer.tokenizeStemmedWords(
+      TextNormalizer.normalize(productName),
+    );
+    final productCoreWords = productNameWords.difference(brandWords);
+
+    final categoryWords = <String>{};
+    for (final rawTag in categoriesTags) {
+      final cleanedTag = rawTag.contains(':')
+          ? rawTag.substring(rawTag.indexOf(':') + 1)
+          : rawTag;
+      categoryWords.addAll(
+        TextNormalizer.tokenizeStemmedWords(
+          TextNormalizer.normalize(cleanedTag.replaceAll('-', ' ')),
+        ),
+      );
+    }
+
+    final candidateSemanticWords = <String>{
+      ...productCoreWords,
+      ...categoryWords,
+    };
+
+    bool matchesToken(String token, Set<String> pool) {
+      if (pool.contains(token)) return true;
+      if (token.length >= 4) {
+        for (final w in pool) {
+          if (w.startsWith(token) || (w.length >= 4 && token.startsWith(w))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // Separate non-brand core food tokens from brand tokens automatically
+    final coreQueryTokens = queryProfile.primaryTokens
+        .where((t) => !matchesToken(t, brandWords))
+        .toList();
+
+    if (coreQueryTokens.isEmpty) {
+      // Query contained only brand words -> require match in name or brands
+      final allCandidateWords = <String>{...productNameWords, ...brandWords};
+      return queryProfile.primaryTokens.any(
+        (t) => matchesToken(t, allCandidateWords),
+      );
+    }
+
+    final matchedCoreCount = coreQueryTokens
+        .where((t) => matchesToken(t, candidateSemanticWords))
+        .length;
+    if (matchedCoreCount == 0) {
+      return false;
+    }
+
+    // In Portuguese noun phrases, the first non-brand primary token represents
+    // the food type/category head (e.g., "<tipo> <marca>").
+    final headMatched = matchesToken(
+      coreQueryTokens.first,
+      candidateSemanticWords,
+    );
+    if (headMatched) {
+      return true;
+    }
+
+    // If the head food word is absent (e.g., generic container noun omitted in
+    // product title), accept ONLY when at least 2 distinct non-brand tokens
+    // match and cover >= 60% of the core tokens.
+    return matchedCoreCount >= 2 &&
+        (matchedCoreCount / coreQueryTokens.length) >= 0.6;
+  }
 }
 
 /// Layer 2 nutritional data source: Open Food Facts v2 API for barcode lookup
@@ -251,8 +338,9 @@ class OpenFoodFactsService {
   }
 
   /// Queries Open Food Facts Brasil for branded/packaged products using a short
-  /// timeout (`<= 3s`) and strict Atwater nutritional integrity validation so
-  /// corrupt/incomplete records fall through cleanly to Stage 3 (`WEB_SEARCH`).
+  /// timeout (`<= 3s`), strict Atwater nutritional integrity validation, and
+  /// semantic/category adherence filtering so corrupt records or brand-only
+  /// category collisions fall through cleanly to Stage 3 (`WEB_SEARCH`).
   Future<List<FoodItem>> searchProductsBrazil(
     String query, {
     int pageSize = 3,
@@ -264,6 +352,7 @@ class OpenFoodFactsService {
     final effectiveTimeout = timeout > defaultTextSearchTimeout
         ? defaultTextSearchTimeout
         : timeout;
+    final fetchPageSize = math.max(pageSize * 2, 6);
 
     final uri = Uri.https(
       AppConstants.openFoodFactsBrHost,
@@ -273,9 +362,9 @@ class OpenFoodFactsService {
         'search_simple': '1',
         'action': 'process',
         'json': '1',
-        'page_size': '$pageSize',
+        'page_size': '$fetchPageSize',
         'fields':
-            'code,product_name,product_name_pt,brands,serving_quantity,serving_size,nutriments',
+            'code,product_name,product_name_pt,brands,categories_tags,serving_quantity,serving_size,nutriments',
       },
     );
 
@@ -302,9 +391,22 @@ class OpenFoodFactsService {
       for (final raw in rawProducts) {
         if (raw is! Map<String, dynamic>) continue;
         final item = _parseProductMap(raw);
-        if (item != null) {
-          results.add(item);
+        if (item == null) continue;
+
+        final rawTags = raw['categories_tags'];
+        final categoriesTags = rawTags is List
+            ? rawTags.whereType<String>().toList()
+            : const <String>[];
+        if (!OffNutritionValidator.matchesQueryCategory(
+          query: trimmed,
+          productName: item.name,
+          brands: item.brand,
+          categoriesTags: categoriesTags,
+        )) {
+          continue;
         }
+
+        results.add(item);
         if (results.length >= pageSize) break;
       }
       return results;
