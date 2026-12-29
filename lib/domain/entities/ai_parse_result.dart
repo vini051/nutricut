@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 import 'package:nutricut/domain/entities/food_item.dart';
+import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
 double _safeScalePer100g(double per100g, double grams) {
@@ -352,4 +353,80 @@ class PendingAiInput {
         return 'Descrição preservada para reenvio';
     }
   }
+}
+
+/// Resolves the most accurate [NutritionDataSource] badge for an already saved
+/// [MealLogEntry] when opened in `Editar Registro`.
+NutritionDataSource resolveNutritionSourceForLog(
+  MealLogEntry entry, {
+  FoodItem? linkedFood,
+}) {
+  if (linkedFood != null) {
+    switch (linkedFood.source) {
+      case FoodSource.taco:
+        return NutritionDataSource.taco;
+      case FoodSource.custom:
+        return NutritionDataSource.custom;
+      case FoodSource.openFoodFacts:
+        return NutritionDataSource.openFoodFacts;
+      case FoodSource.ai:
+        return NutritionDataSource.aiEstimate;
+    }
+  }
+
+  final fid = (entry.foodId ?? '').toLowerCase();
+  if (fid.startsWith('taco_')) return NutritionDataSource.taco;
+  if (fid.startsWith('custom_')) return NutritionDataSource.custom;
+  if (fid.startsWith('off_')) return NutritionDataSource.openFoodFacts;
+
+  switch (entry.source.toLowerCase()) {
+    case 'taco':
+      return NutritionDataSource.taco;
+    case 'custom':
+      return NutritionDataSource.custom;
+    case 'barcode':
+    case 'open_food_facts':
+      return NutritionDataSource.openFoodFacts;
+    case 'web_search':
+      return NutritionDataSource.webSearch;
+    default:
+      return NutritionDataSource.aiEstimate;
+  }
+}
+
+/// Applies portion, meal type, and optional local-food swap changes from
+/// `Editar Registro` onto a persisted [MealLogEntry], preserving exact grams
+/// and stamping a fresh UTC `updatedAt` for deterministic GitHub LWW sync.
+MealLogEntry applyEditedDraftToMealLog({
+  required MealLogEntry original,
+  required DraftMealItem edited,
+  required MealType mealType,
+  DateTime? now,
+}) {
+  final wasSwapped =
+      edited.foodId != original.foodId || edited.name != original.foodName;
+  final nextSource = wasSwapped
+      ? switch (edited.nutritionSource) {
+          NutritionDataSource.taco => 'taco',
+          NutritionDataSource.custom => 'custom',
+          NutritionDataSource.openFoodFacts => 'barcode',
+          NutritionDataSource.webSearch => 'web_search',
+          NutritionDataSource.aiEstimate => 'manual',
+        }
+      : original.source;
+
+  return original.copyWith(
+    foodId: edited.foodId,
+    clearFoodId: edited.foodId == null,
+    foodName: edited.name,
+    grams: edited.grams,
+    kcalPer100g: edited.kcalPer100g,
+    proteinPer100g: edited.proteinPer100g,
+    carbsPer100g: edited.carbsPer100g,
+    fatPer100g: edited.fatPer100g,
+    fiberPer100g: edited.fiberPer100g,
+    source: nextSource,
+    mealType: mealType,
+    updatedAt: (now ?? DateTime.now()).toUtc(),
+  );
 }

@@ -86,6 +86,8 @@ class ReviewItemsSheet extends StatefulWidget {
 
 class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   late List<DraftMealItem> _items;
+  final List<({int index, DraftMealItem item})> _removedHistory = [];
+  int _addedSeq = 0;
   late MealType _selectedMealType;
   late final Map<MealType, GlobalKey> _mealChipKeys;
   final GlobalKey _mealScrollKey = GlobalKey();
@@ -222,6 +224,53 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
     }
   }
 
+  Future<void> _addItemFromBase() async {
+    final searchFn = _resolveLocalSearchFn();
+    await AppHaptics.selection();
+    if (!mounted) return;
+
+    final chosen = await showModalBottomSheet<NutritionAlternative>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _FoodSwapBottomSheet(
+        currentItem: null,
+        searchLocalFoods: searchFn,
+      ),
+    );
+
+    if (chosen != null && mounted) {
+      await AppHaptics.confirm();
+      if (!mounted) return;
+      final defaultGrams =
+          (chosen.defaultServingG.isFinite && chosen.defaultServingG > 0)
+              ? chosen.defaultServingG
+              : 100.0;
+      setState(() {
+        _items.add(
+          DraftMealItem(
+            tempId: 'added_${DateTime.now().microsecondsSinceEpoch}_${_addedSeq++}',
+            foodId: chosen.id,
+            name: chosen.name,
+            brand: chosen.brand,
+            barcode: chosen.barcode,
+            grams: defaultGrams,
+            kcalPer100g: chosen.kcalPer100g,
+            proteinPer100g: chosen.proteinPer100g,
+            carbsPer100g: chosen.carbsPer100g,
+            fatPer100g: chosen.fatPer100g,
+            fiberPer100g: chosen.fiberPer100g,
+            householdMeasureNote: chosen.defaultServingLabel,
+            source: 'manual',
+            nutritionSource: chosen.source,
+            canSaveAsCustomFood: false,
+            saveAsCustomFood: false,
+          ),
+        );
+      });
+    }
+  }
+
   Future<void> _editExternalItemMacros(int index) async {
     final current = _items[index];
     await AppHaptics.selection();
@@ -262,7 +311,30 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
     await AppHaptics.light();
     if (!mounted || index >= _items.length) return;
     setState(() {
-      _items.removeAt(index);
+      final removed = _items.removeAt(index);
+      _removedHistory.add((index: index, item: removed));
+    });
+  }
+
+  void _undoLastRemoved() {
+    if (_removedHistory.isEmpty) return;
+    AppHaptics.selection();
+    setState(() {
+      final last = _removedHistory.removeLast();
+      final insertAt = last.index.clamp(0, _items.length);
+      _items.insert(insertAt, last.item);
+    });
+  }
+
+  void _restoreAllRemoved() {
+    if (_removedHistory.isEmpty) return;
+    AppHaptics.confirm();
+    setState(() {
+      while (_removedHistory.isNotEmpty) {
+        final entry = _removedHistory.removeLast();
+        final insertAt = entry.index.clamp(0, _items.length);
+        _items.insert(insertAt, entry.item);
+      }
     });
   }
 
@@ -345,7 +417,7 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                           const SizedBox(height: 2),
                           Text(
                             widget.isEditingExisting
-                                ? 'Ajuste a gramatura, zere para remover ou toque na lixeira.'
+                                ? 'Ajuste a gramatura, troque o alimento na base ou toque na lixeira.'
                                 : 'Ajuste porções, troque itens da base ou edite macros antes de salvar.',
                             style: TextStyle(
                               fontSize: 12.5,
@@ -468,18 +540,133 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     ),
                     const SizedBox(height: 12),
 
-                    // Editable items list
+                    // Inline undo strip when items were removed during this review session
+                    if (!widget.isEditingExisting &&
+                        _items.isNotEmpty &&
+                        _removedHistory.isNotEmpty) ...[
+                      Container(
+                        key: const Key('review_undo_banner'),
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: scheme.outline),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.history_rounded,
+                              size: 16,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _removedHistory.length == 1
+                                    ? '1 item removido nesta revisão'
+                                    : '${_removedHistory.length} itens removidos nesta revisão',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              key: const Key('review_undo_remove_button'),
+                              onPressed: _undoLastRemoved,
+                              style: TextButton.styleFrom(
+                                foregroundColor: AppTheme.emerald,
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              child: const Text(
+                                'Desfazer',
+                                style: TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    // Editable items list OR recoverable empty state
                     if (_items.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 28),
-                        child: Center(
-                          child: Text(
-                            'Todos os itens foram removidos.',
-                            style: TextStyle(color: scheme.onSurfaceVariant),
-                          ),
+                      Container(
+                        key: const Key('review_empty_state'),
+                        margin: const EdgeInsets.symmetric(vertical: 12),
+                        padding: const EdgeInsets.all(18),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHigh.withValues(alpha: 0.6),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: scheme.outline),
+                        ),
+                        child: Column(
+                          children: [
+                            Icon(
+                              Icons.restaurant_menu_rounded,
+                              size: 32,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Todos os itens foram removidos.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Restaure os itens removidos ou adicione um alimento da base local.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                if (_removedHistory.isNotEmpty)
+                                  FilledButton.tonalIcon(
+                                    key: const Key('review_restore_items_button'),
+                                    onPressed: _restoreAllRemoved,
+                                    icon: const Icon(
+                                      Icons.restore_rounded,
+                                      size: 18,
+                                    ),
+                                    label: Text(
+                                      _removedHistory.length == 1
+                                          ? 'Restaurar item'
+                                          : 'Restaurar itens (${_removedHistory.length})',
+                                    ),
+                                  ),
+                                OutlinedButton.icon(
+                                  key: const Key(
+                                    'review_add_from_base_empty_button',
+                                  ),
+                                  onPressed: _addItemFromBase,
+                                  icon: const Icon(Icons.add_rounded, size: 18),
+                                  label: const Text('Adicionar da base'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                       )
-                    else
+                    else ...[
                       ...List.generate(_items.length, (idx) {
                         final item = _items[idx];
                         final isExternalSource =
@@ -500,7 +687,7 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                             item: item,
                             isDark: isDark,
                             canRemove: true,
-                            canSwap: !widget.isEditingExisting,
+                            canSwap: true,
                             canEditMacros: showExternalControls,
                             showOptInSaveToggle: showExternalControls,
                             allowZero:
@@ -516,6 +703,30 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                           ),
                         );
                       }),
+                      if (!widget.isEditingExisting)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2, bottom: 4),
+                          child: OutlinedButton.icon(
+                            key: const Key('review_add_from_base_button'),
+                            onPressed: _addItemFromBase,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: AppTheme.emerald,
+                              side: BorderSide(
+                                color: AppTheme.emerald.withValues(alpha: 0.45),
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 11),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text(
+                              'Adicionar da base',
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                    ],
                   ],
                 ),
               ),
@@ -845,90 +1056,87 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
                 ),
             ],
           ),
-          if (!widget.highlightDeleteIcon || widget.canSwap || widget.canEditMacros) ...[
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (!widget.highlightDeleteIcon)
-                  _NutritionSourceBadge(source: item.nutritionSource),
-                if (widget.canSwap)
-                  InkWell(
-                    key: Key('review_swap_item_${item.tempId}'),
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: widget.onSwap,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: scheme.surface,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: scheme.outline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.swap_horiz_rounded,
-                            size: 13,
-                            color: scheme.primary,
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _NutritionSourceBadge(source: item.nutritionSource),
+              if (widget.canSwap)
+                InkWell(
+                  key: Key('review_swap_item_${item.tempId}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: widget.onSwap,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.surface,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: scheme.outline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.swap_horiz_rounded,
+                          size: 13,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          'Trocar',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
                           ),
-                          const SizedBox(width: 3),
-                          Text(
-                            'Trocar',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
-                if (widget.canEditMacros)
-                  InkWell(
-                    key: Key('review_edit_macros_${item.tempId}'),
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: widget.onEditMacros,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: scheme.surface,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: scheme.outline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.tune_rounded,
-                            size: 12,
+                ),
+              if (widget.canEditMacros)
+                InkWell(
+                  key: Key('review_edit_macros_${item.tempId}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: widget.onEditMacros,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.surface,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: scheme.outline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.tune_rounded,
+                          size: 12,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          'Editar',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
                             color: scheme.onSurfaceVariant,
                           ),
-                          const SizedBox(width: 3),
-                          Text(
-                            'Editar',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
-              ],
-            ),
-          ],
+                ),
+            ],
+          ),
           if (item.householdMeasureNote != null &&
               item.householdMeasureNote!.isNotEmpty) ...[
             const SizedBox(height: 3),
@@ -1039,11 +1247,11 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
   }
 }
 
-/// Local swap bottom sheet with 2 sections:
+/// Local swap/add bottom sheet with up to 2 sections:
 /// 1. In-memory search alternatives (`CUSTOM` & `TACO` from `lookup_nutrition_data`)
 /// 2. Live instant SQLite search (`TACO` + `Personalizados`)
 class _FoodSwapBottomSheet extends StatefulWidget {
-  final DraftMealItem currentItem;
+  final DraftMealItem? currentItem;
   final LocalFoodSearchFn? searchLocalFoods;
 
   const _FoodSwapBottomSheet({
@@ -1102,10 +1310,20 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
     }
   }
 
+  String _formatGramsLabel(double grams) {
+    final rounded = grams.roundToDouble();
+    if ((grams - rounded).abs() < 0.05) {
+      return grams.round().toString();
+    }
+    return grams.toStringAsFixed(1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final alternatives = widget.currentItem.alternatives;
+    final current = widget.currentItem;
+    final isSwapMode = current != null;
+    final alternatives = current?.alternatives ?? const <NutritionAlternative>[];
 
     return DraggableScrollableSheet(
       expand: false,
@@ -1137,7 +1355,9 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Trocar Alimento',
+                            isSwapMode
+                                ? 'Trocar Alimento'
+                                : 'Adicionar da Base Local',
                             style: TextStyle(
                               fontSize: 17,
                               fontWeight: FontWeight.w800,
@@ -1145,7 +1365,9 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                             ),
                           ),
                           Text(
-                            'A porção atual (${widget.currentItem.grams.round()}g) será mantida.',
+                            isSwapMode
+                                ? 'A porção atual (${_formatGramsLabel(current.grams)}g) será mantida.'
+                                : 'Escolha um alimento da Tabela TACO ou dos Meus Alimentos.',
                             style: TextStyle(
                               fontSize: 12,
                               color: scheme.onSurfaceVariant,
@@ -1179,8 +1401,7 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                       const SizedBox(height: 8),
                       ...alternatives.map((alt) {
                         final isSelected =
-                            widget.currentItem.foodId != null &&
-                            widget.currentItem.foodId == alt.id;
+                            current?.foodId != null && current!.foodId == alt.id;
                         return Padding(
                           padding: const EdgeInsets.only(bottom: 8),
                           child: _SwapOptionTile(
@@ -1252,8 +1473,7 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                         ..._searchResults.map((food) {
                           final alt = NutritionAlternative.fromFoodItem(food);
                           final isSelected =
-                              widget.currentItem.foodId != null &&
-                              widget.currentItem.foodId == food.id;
+                              current?.foodId != null && current!.foodId == food.id;
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: _SwapOptionTile(
