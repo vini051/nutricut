@@ -109,9 +109,11 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
         return const [];
       }
 
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final candidates = decoded['candidates'] as List<dynamic>?;
+      final dynamic rawDecoded = jsonDecode(response.body);
+      if (rawDecoded is! Map<String, dynamic>) return const [];
+      final candidates = rawDecoded['candidates'] as List<dynamic>?;
       if (candidates == null || candidates.isEmpty) return const [];
+      if (candidates.first is! Map<String, dynamic>) return const [];
 
       final firstCandidate = candidates.first as Map<String, dynamic>;
 
@@ -140,6 +142,11 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
 
       // Numeric macro sanity guard
       if (name.isEmpty ||
+          !kcal.isFinite ||
+          !protein.isFinite ||
+          !carbs.isFinite ||
+          !fat.isFinite ||
+          !fiber.isFinite ||
           kcal < 0 ||
           kcal > 950 ||
           protein < 0 ||
@@ -149,10 +156,14 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
           fat < 0 ||
           fat > 100 ||
           fiber < 0 ||
-          fiber > 100) {
+          fiber > 100 ||
+          (protein + carbs + fat) > 105) {
         return const [];
       }
       if (kcal == 0 && (protein + carbs + fat) > 0.5) {
+        return const [];
+      }
+      if (kcal > 0 && (protein + carbs + fat + fiber) <= 0) {
         return const [];
       }
 
@@ -168,6 +179,7 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
           name: name,
           brand: referenceLabel,
           source: NutritionDataSource.webSearch,
+          matchScore: 0.70,
           kcalPer100g: double.parse(kcal.toStringAsFixed(1)),
           proteinPer100g: double.parse(protein.toStringAsFixed(1)),
           carbsPer100g: double.parse(carbs.toStringAsFixed(1)),

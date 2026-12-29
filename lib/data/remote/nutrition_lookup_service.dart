@@ -10,7 +10,9 @@ class NutritionLookupCandidate {
   final String id;
   final String name;
   final String? brand;
+  final String? barcode;
   final NutritionDataSource source;
+  final double matchScore;
   final double kcalPer100g;
   final double proteinPer100g;
   final double carbsPer100g;
@@ -23,7 +25,9 @@ class NutritionLookupCandidate {
     required this.id,
     required this.name,
     this.brand,
+    this.barcode,
     required this.source,
+    this.matchScore = 0.0,
     required this.kcalPer100g,
     required this.proteinPer100g,
     required this.carbsPer100g,
@@ -33,11 +37,28 @@ class NutritionLookupCandidate {
     this.defaultServingLabel,
   });
 
+  NutritionAlternative toAlternative() => NutritionAlternative(
+        id: id,
+        name: name,
+        brand: brand,
+        barcode: barcode,
+        source: source,
+        matchScore: matchScore,
+        kcalPer100g: kcalPer100g,
+        proteinPer100g: proteinPer100g,
+        carbsPer100g: carbsPer100g,
+        fatPer100g: fatPer100g,
+        fiberPer100g: fiberPer100g,
+        defaultServingG: defaultServingG,
+        defaultServingLabel: defaultServingLabel,
+      );
+
   Map<String, dynamic> toToolJson() => {
         'id': id,
         'name': name,
         if (brand != null && brand!.isNotEmpty) 'brand': brand,
         'source': source.apiValue,
+        'match_score': matchScore,
         'kcal_per_100g': kcalPer100g,
         'protein_per_100g': proteinPer100g,
         'carbs_per_100g': carbsPer100g,
@@ -52,10 +73,12 @@ class NutritionLookupCandidate {
 class NutritionQueryResult {
   final String query;
   final List<NutritionLookupCandidate> candidates;
+  final List<NutritionLookupCandidate> localCandidates;
 
   const NutritionQueryResult({
     required this.query,
     required this.candidates,
+    this.localCandidates = const [],
   });
 
   Map<String, dynamic> toToolJson() => {
@@ -64,17 +87,37 @@ class NutritionQueryResult {
       };
 }
 
-/// Hybrid 4-layer Agentic RAG lookup engine backing Gemini's `lookup_nutrition_data` tool.
+class NutritionBatchLookupResult {
+  final Map<String, dynamic> toolPayload;
+  final List<NutritionQueryResult> queryResults;
+
+  const NutritionBatchLookupResult({
+    required this.toolPayload,
+    required this.queryResults,
+  });
+}
+
+/// Unified Local Retrieval + Hardened External Cascade engine backing Gemini's
+/// `lookup_nutrition_data` tool:
 ///
-/// Runs all queries in parallel through a strict cost- and latency-aware cascade:
-/// 1. Local SQLite `CUSTOM` (instant, user-saved foods & scanned labels).
-/// 2. Local SQLite `TACO` (instant, complete 597+ UNICAMP TACO catalog + cutting staples).
-/// 3. `OPEN_FOOD_FACTS` Brasil (short 4s timeout): consulted ONLY when local search
-///    lacks a strong match or query looks like a branded/packaged item.
-/// 4. `WEB_SEARCH` (verified Google Search Grounding, 8s timeout): consulted ONLY when
-///    Layers 1–3 returned no strong local match AND Open Food Facts returned no product.
-/// 5. If all 4 layers yield nothing, Gemini falls back honestly to `AI_ESTIMATE`.
+/// - **Stage 1 (Unified Local SQLite Retrieval, < 5ms):** simultaneously queries
+///   `custom_foods` (up to 3) AND `taco` + `taco_ext_*` (up to 5) with pure
+///   lexical relevance scoring (`match_score`), returning BOTH pools in a single
+///   payload without blind `CUSTOM > TACO` short-circuiting so the LLM selects
+///   the candidate semantically most faithful to the user's speech/photo.
+///   Local candidates are retained in memory for instant 1-tap swapping in
+///   `ReviewItemsSheet`.
+/// - **Stage 2 (`OPEN_FOOD_FACTS` Brasil, timeout <= 3s):** consulted ONLY when
+///   no local candidate achieves sufficient adherence or a branded/packaged item
+///   is absent locally; every payload passes `OffNutritionValidator` (Atwater).
+/// - **Stage 3 (`WEB_SEARCH`):** isolated Google Search Grounding verified by
+///   `groundingMetadata`, triggered ONLY when Stages 1 & 2 miss.
+/// - **Stage 4 (`AI_ESTIMATE`):** last explicit fallback when Stages 1–3 miss.
 class NutritionLookupService {
+  static const int maxCustomCandidates = 3;
+  static const int maxTacoCandidates = 5;
+  static const double strongLocalMatchThreshold = 0.72;
+
   final FoodRepository _foodRepo;
   final OpenFoodFactsService _openFoodFacts;
   final WebNutritionSearchService? _webSearch;
@@ -85,11 +128,11 @@ class NutritionLookupService {
     required this._foodRepo,
     required this._openFoodFacts,
     this._webSearch,
-    this._openFoodFactsTimeout = const Duration(seconds: 4),
+    this._openFoodFactsTimeout = OpenFoodFactsService.defaultTextSearchTimeout,
     this._webSearchTimeout = const Duration(seconds: 8),
   });
 
-  Future<Map<String, dynamic>> lookupBatch(
+  Future<NutritionBatchLookupResult> lookupBatchDetailed(
     List<String> rawQueries, {
     String? model,
   }) async {
@@ -104,17 +147,34 @@ class NutritionLookupService {
     }
 
     if (cleanQueries.isEmpty) {
-      return {'results': const <Map<String, dynamic>>[]};
+      return const NutritionBatchLookupResult(
+        toolPayload: {'results': <Map<String, dynamic>>[]},
+        queryResults: [],
+      );
     }
 
     final results = await Future.wait(
       cleanQueries.map((q) => lookupSingle(q, model: model)),
     );
 
-    return {
-      'precedence': 'CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH > AI_ESTIMATE',
+    final payload = {
+      'selection_strategy':
+          'Compare CUSTOM and TACO candidates semantically by match_score and exact user intent (generic food -> TACO, explicit brand/user product -> CUSTOM); use OPEN_FOOD_FACTS -> WEB_SEARCH -> AI_ESTIMATE only when local candidates do not match.',
       'results': results.map((r) => r.toToolJson()).toList(),
     };
+
+    return NutritionBatchLookupResult(
+      toolPayload: payload,
+      queryResults: results,
+    );
+  }
+
+  Future<Map<String, dynamic>> lookupBatch(
+    List<String> rawQueries, {
+    String? model,
+  }) async {
+    final detailed = await lookupBatchDetailed(rawQueries, model: model);
+    return detailed.toolPayload;
   }
 
   Future<NutritionQueryResult> lookupSingle(
@@ -123,32 +183,57 @@ class NutritionLookupService {
   }) async {
     final profile = TextNormalizer.extractSearchTokens(query);
 
-    // Layer 1 & 2: Instant local SQLite lookup (CUSTOM + TACO) with smart token scoring
-    final localMatches = await _foodRepo.searchFoods(query, limit: 18);
+    // Stage 1: Simultaneous unified local retrieval (CUSTOM up to 3 + TACO up to 5)
+    final localPools = await Future.wait([
+      _foodRepo.searchFoodsScored(
+        query,
+        limit: maxCustomCandidates,
+        filter: FoodSourceFilter.custom,
+      ),
+      _foodRepo.searchFoodsScored(
+        query,
+        limit: maxTacoCandidates,
+        filter: FoodSourceFilter.taco,
+      ),
+    ]);
 
-    final customCandidates = <NutritionLookupCandidate>[];
-    final tacoCandidates = <NutritionLookupCandidate>[];
+    final customScored = localPools[0];
+    final tacoScored = localPools[1];
 
-    for (final item in localMatches) {
-      if (item.source == FoodSource.taco) {
-        if (tacoCandidates.length < 3) {
-          tacoCandidates.add(_toCandidate(item, NutritionDataSource.taco));
-        }
-      } else {
-        if (customCandidates.length < 3) {
-          customCandidates.add(_toCandidate(item, NutritionDataSource.custom));
-        }
-      }
-    }
+    final allLocalScored = <ScoredFoodItem>[
+      ...customScored,
+      ...tacoScored,
+    ]..sort((a, b) {
+        final byMatch = b.matchScore.compareTo(a.matchScore);
+        if (byMatch != 0) return byMatch;
+        final byRaw = b.rawScore.compareTo(a.rawScore);
+        if (byRaw != 0) return byRaw;
+        return a.item.name.length.compareTo(b.item.name.length);
+      });
+
+    final localCandidates = allLocalScored
+        .map(
+          (s) => _toCandidate(
+            s.item,
+            s.item.source == FoodSource.taco
+                ? NutritionDataSource.taco
+                : NutritionDataSource.custom,
+            matchScore: s.matchScore,
+          ),
+        )
+        .toList();
 
     final hasStrongLocalMatch = _hasStrongLocalMatch(
       profile: profile,
-      localItems: localMatches,
+      scoredLocal: allLocalScored,
     );
-    final looksBranded = _looksLikeBrandedProduct(query, localMatches);
+    final looksBranded = _looksLikeBrandedProduct(
+      query,
+      customScored: customScored,
+      tacoScored: tacoScored,
+    );
 
-    // Layer 3: Open Food Facts Brasil when no strong local match exists or
-    // query appears to reference a branded/packaged product.
+    // Stage 2: Open Food Facts Brasil (<= 3s timeout + strict Atwater gate)
     final offCandidates = <NutritionLookupCandidate>[];
     if (!hasStrongLocalMatch || looksBranded) {
       final offItems = await _openFoodFacts.searchProductsBrazil(
@@ -158,13 +243,17 @@ class NutritionLookupService {
       );
       for (final item in offItems.take(3)) {
         offCandidates.add(
-          _toCandidate(item, NutritionDataSource.openFoodFacts),
+          _toCandidate(
+            item,
+            NutritionDataSource.openFoodFacts,
+            matchScore: 0.75,
+          ),
         );
       }
     }
 
-    // Layer 4: Verified Web Search Grounding (TBCA/USDA/official sources) ONLY
-    // when Layers 1-3 missed (no strong local match AND no Open Food Facts hit).
+    // Stage 3: Verified Web Search Grounding (TBCA/USDA/official) ONLY when
+    // Stages 1 & 2 failed to deliver a reliable match (including OFF timeout/rejection).
     final webCandidates = <NutritionLookupCandidate>[];
     final webSearch = _webSearch;
     if (webSearch != null && !hasStrongLocalMatch && offCandidates.isEmpty) {
@@ -176,31 +265,29 @@ class NutritionLookupService {
       webCandidates.addAll(grounded.take(2));
     }
 
-    // Return ordered strictly by precedence:
-    // CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH
     return NutritionQueryResult(
       query: query,
+      localCandidates: localCandidates,
       candidates: [
-        ...customCandidates,
-        ...tacoCandidates,
+        ...localCandidates,
         ...offCandidates,
         ...webCandidates,
       ],
     );
   }
 
-  /// Checks whether the top local candidate covers ALL primary food tokens
-  /// without a nutritional polarity contradiction (e.g., `sem acucar` vs `com acucar`).
-  ///
-  /// Discard/serving words (like `casca` in `"jabuticaba com casca"` when TACO
-  /// stores `"Jabuticaba, crua"`) do NOT break strong local matches.
+  /// Checks whether at least one local candidate (`CUSTOM` or `TACO`) reaches
+  /// high lexical adherence (`matchScore >= 0.72`), covers ALL primary food
+  /// tokens, and does not contradict explicit nutritional polarity.
   bool _hasStrongLocalMatch({
     required SearchTokenProfile profile,
-    required List<FoodItem> localItems,
+    required List<ScoredFoodItem> scoredLocal,
   }) {
-    if (localItems.isEmpty || profile.isEmpty) return false;
-    final top = localItems.first;
-    final topNorm = top.normalizedSearchIndex;
+    if (scoredLocal.isEmpty || profile.isEmpty) return false;
+    final top = scoredLocal.first;
+    if (top.matchScore < strongLocalMatchThreshold) return false;
+
+    final topNorm = top.item.normalizedSearchIndex;
     final topWords = TextNormalizer.tokenizeStemmedWords(topNorm);
 
     final requiredTokens = profile.primaryTokens.isNotEmpty
@@ -214,7 +301,6 @@ class NutritionLookupService {
       if (!matched) return false;
     }
 
-    // Reject strong match if top local item contradicts explicit polarity
     for (final negated in profile.negatedModifiers) {
       if (topNorm.contains('com $negated') &&
           !topNorm.contains('sem $negated')) {
@@ -224,33 +310,60 @@ class NutritionLookupService {
     return true;
   }
 
-  bool _looksLikeBrandedProduct(String query, List<FoodItem> localItems) {
-    final norm = TextNormalizer.normalize(query);
-    if (norm.contains('zero') ||
-        norm.contains('light') ||
-        norm.contains('fit') ||
-        norm.contains('whey') ||
-        norm.contains('protein') ||
-        norm.contains('proteico') ||
-        norm.contains('yopro') ||
-        norm.contains('barra') ||
-        norm.contains('biscoito') ||
-        norm.contains('bolacha') ||
-        norm.contains('iogurte')) {
-      return localItems.every((i) => i.source == FoodSource.taco);
+  bool _looksLikeBrandedProduct(
+    String query, {
+    required List<ScoredFoodItem> customScored,
+    required List<ScoredFoodItem> tacoScored,
+  }) {
+    // If the user already has a strong CUSTOM match for this exact query, don't
+    // waste external network latency.
+    if (customScored.isNotEmpty &&
+        customScored.first.matchScore >= strongLocalMatchThreshold) {
+      return false;
     }
-    return false;
+    final norm = TextNormalizer.normalize(query);
+    const packagedSignals = [
+      'zero',
+      'light',
+      'fit',
+      'whey',
+      'protein',
+      'proteico',
+      'yopro',
+      'danone',
+      'nestle',
+      'piracanjuba',
+      'italac',
+      'barra',
+      'biscoito',
+      'bolacha',
+      'iogurte',
+      'achocolatado',
+      'refrigerante',
+    ];
+    final hasSignal = packagedSignals.any((s) => norm.contains(s));
+    if (!hasSignal) return false;
+
+    // Even for packaged signals, if TACO has an exact >= 0.85 match (e.g., generic "whey concentrado"),
+    // only hit OFF when there are extra unmatched words or brand hints.
+    if (tacoScored.isNotEmpty && tacoScored.first.matchScore >= 0.85) {
+      return false;
+    }
+    return true;
   }
 
   NutritionLookupCandidate _toCandidate(
     FoodItem item,
-    NutritionDataSource source,
-  ) {
+    NutritionDataSource source, {
+    required double matchScore,
+  }) {
     return NutritionLookupCandidate(
       id: item.id,
       name: item.displayName,
       brand: item.brand,
+      barcode: item.barcode,
       source: source,
+      matchScore: matchScore,
       kcalPer100g: item.kcalPer100g,
       proteinPer100g: item.proteinPer100g,
       carbsPer100g: item.carbsPer100g,

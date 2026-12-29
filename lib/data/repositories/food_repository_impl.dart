@@ -19,31 +19,124 @@ class FoodRepositoryImpl implements FoodRepository {
     'bebidas alcoolicas e nao alcoolicas',
   };
 
+  static const Set<String> _preparationExtraWords = {
+    'infusao',
+    'preparado',
+    'preparada',
+    'pronto',
+    'pronta',
+    'tradicional',
+    'simples',
+    'comum',
+    'generico',
+    'generica',
+    'tipo',
+  };
+
+  String _sourceFilterClause(FoodSourceFilter filter, {String prefix = ''}) {
+    switch (filter) {
+      case FoodSourceFilter.all:
+        return '';
+      case FoodSourceFilter.taco:
+        return " AND ${prefix}source = 'taco'";
+      case FoodSourceFilter.custom:
+        return " AND ${prefix}source != 'taco'";
+    }
+  }
+
   @override
-  Future<List<FoodItem>> searchFoods(String query, {int limit = 40}) async {
+  Future<List<FoodItem>> searchFoods(
+    String query, {
+    int limit = 40,
+    FoodSourceFilter filter = FoodSourceFilter.all,
+  }) async {
+    final scored = await searchFoodsScored(query, limit: limit, filter: filter);
+    return scored.map((e) => e.item).toList();
+  }
+
+  @override
+  Future<List<FoodItem>> getRecentlyLoggedFoods({
+    int limit = 15,
+    FoodSourceFilter filter = FoodSourceFilter.all,
+  }) async {
+    final db = await _appDb.database;
+    final filterSql = _sourceFilterClause(filter, prefix: 'f.');
+    final rows = await db.rawQuery(
+      '''
+      SELECT f.*
+      FROM foods f
+      INNER JOIN (
+        SELECT food_id, MAX(created_at) AS last_used
+        FROM meal_logs
+        WHERE deleted_at IS NULL AND food_id IS NOT NULL
+        GROUP BY food_id
+      ) recent ON recent.food_id = f.id
+      WHERE f.deleted_at IS NULL$filterSql
+      ORDER BY recent.last_used DESC
+      LIMIT ?
+      ''',
+      [limit],
+    );
+    return rows.map(FoodItem.fromDbMap).toList();
+  }
+
+  @override
+  Future<List<ScoredFoodItem>> searchFoodsScored(
+    String query, {
+    int limit = 40,
+    FoodSourceFilter filter = FoodSourceFilter.all,
+  }) async {
     final db = await _appDb.database;
     final profile = TextNormalizer.extractSearchTokens(query);
+    final filterSql = _sourceFilterClause(filter);
 
     if (profile.normalizedQuery.isEmpty) {
-      // Return custom foods first, then popular TACO staples
-      final rows = await db.query(
-        'foods',
-        where: 'deleted_at IS NULL',
-        orderBy:
-            "CASE WHEN source != 'taco' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC",
-        limit: limit,
+      final recent = await getRecentlyLoggedFoods(
+        limit: math.min(limit, 12),
+        filter: filter,
       );
-      return rows.map(FoodItem.fromDbMap).toList();
+      final seenIds = <String>{for (final item in recent) item.id};
+      final results = <ScoredFoodItem>[
+        for (final item in recent)
+          ScoredFoodItem(item: item, rawScore: 1000, matchScore: 1.0),
+      ];
+
+      if (results.length < limit) {
+        final rows = await db.rawQuery(
+          '''
+          SELECT * FROM foods
+          WHERE deleted_at IS NULL$filterSql
+          ORDER BY name COLLATE NOCASE ASC
+          LIMIT ?
+          ''',
+          [limit + seenIds.length],
+        );
+        for (final row in rows) {
+          final item = FoodItem.fromDbMap(row);
+          if (seenIds.add(item.id)) {
+            results.add(
+              ScoredFoodItem(item: item, rawScore: 1, matchScore: 0.5),
+            );
+            if (results.length >= limit) break;
+          }
+        }
+      }
+      return results;
     }
 
     final sqlTokens = profile.queryTokens.isNotEmpty
         ? profile.queryTokens
         : [profile.normalizedQuery];
-    final candidateFetchLimit = math.max(limit * 4, 120);
+    final candidateFetchLimit = math.max(limit * 5, 140);
     final candidatesById = <String, FoodItem>{};
 
     // Pass 1: Strict AND across primary food tokens (highest precision).
     final andClauses = <String>['deleted_at IS NULL'];
+    if (filter == FoodSourceFilter.taco) {
+      andClauses.add("source = 'taco'");
+    } else if (filter == FoodSourceFilter.custom) {
+      andClauses.add("source != 'taco'");
+    }
     final andArgs = <Object?>[];
     for (final token in sqlTokens) {
       andClauses.add('normalized_search LIKE ?');
@@ -54,8 +147,7 @@ class FoodRepositoryImpl implements FoodRepository {
       'foods',
       where: andClauses.join(' AND '),
       whereArgs: andArgs,
-      orderBy:
-          "CASE WHEN source != 'taco' THEN 0 ELSE 1 END, LENGTH(name) ASC, name COLLATE NOCASE ASC",
+      orderBy: 'LENGTH(name) ASC, name COLLATE NOCASE ASC',
       limit: candidateFetchLimit,
     );
     for (final row in andRows) {
@@ -82,9 +174,8 @@ class FoodRepositoryImpl implements FoodRepository {
       final orRows = await db.rawQuery(
         '''
         SELECT * FROM foods
-        WHERE deleted_at IS NULL AND (${orClauses.join(' OR ')})
+        WHERE deleted_at IS NULL$filterSql AND (${orClauses.join(' OR ')})
         ORDER BY (${scoreExprParts.join(' + ')}) DESC,
-                 CASE WHEN source != 'taco' THEN 0 ELSE 1 END,
                  LENGTH(name) ASC,
                  name COLLATE NOCASE ASC
         LIMIT ?
@@ -99,32 +190,40 @@ class FoodRepositoryImpl implements FoodRepository {
 
     if (candidatesById.isEmpty) return [];
 
-    final scored = <({FoodItem item, int score})>[];
+    final scored = <ScoredFoodItem>[];
     for (final item in candidatesById.values) {
-      final score = _scoreCandidate(item, profile);
-      if (score > 0) {
-        scored.add((item: item, score: score));
+      final eval = _scoreCandidate(item, profile);
+      if (eval.rawScore > 0) {
+        scored.add(eval);
       }
     }
 
+    // Pure lexical relevance ordering — NO indiscriminate bias pinning all
+    // CUSTOM entries above better TACO matches.
     scored.sort((a, b) {
-      final byScore = b.score.compareTo(a.score);
+      final byScore = b.rawScore.compareTo(a.rawScore);
       if (byScore != 0) return byScore;
-      if (a.item.source != b.item.source) {
-        if (a.item.source != FoodSource.taco) return -1;
-        if (b.item.source != FoodSource.taco) return 1;
-      }
+      final byMatch = b.matchScore.compareTo(a.matchScore);
+      if (byMatch != 0) return byMatch;
       final byLen = a.item.name.length.compareTo(b.item.name.length);
       if (byLen != 0) return byLen;
       return a.item.name.compareTo(b.item.name);
     });
 
-    return scored.take(limit).map((e) => e.item).toList();
+    return scored.take(limit).toList();
   }
 
-  int _scoreCandidate(FoodItem item, SearchTokenProfile profile) {
+  ScoredFoodItem _scoreCandidate(FoodItem item, SearchTokenProfile profile) {
     final nameNorm = TextNormalizer.normalize(item.name);
+    final brandNorm = TextNormalizer.normalize(item.brand ?? '');
+    final aliasNorm = TextNormalizer.normalize(item.aliases ?? '');
+    final nameWithBrandNorm = brandNorm.isEmpty
+        ? nameNorm
+        : '$nameNorm $brandNorm';
+
     final nameWords = TextNormalizer.tokenizeStemmedWords(nameNorm);
+    final brandWords = TextNormalizer.tokenizeStemmedWords(brandNorm);
+    final aliasWords = TextNormalizer.tokenizeStemmedWords(aliasNorm);
     final firstWord = nameNorm.isEmpty ? '' : nameNorm.split(' ').first;
     final firstWordStem = TextNormalizer.stemToken(firstWord);
 
@@ -132,82 +231,154 @@ class FoodRepositoryImpl implements FoodRepository {
     final fullWords = TextNormalizer.tokenizeStemmedWords(fullNorm);
 
     var score = 0;
+    var phraseSignal = 0.0;
 
     // 1. Full normalized phrase bonuses
     final fullQuery = profile.normalizedQuery;
     if (fullQuery.isNotEmpty) {
-      if (nameNorm == fullQuery) {
-        score += 120;
-      } else if (nameNorm.startsWith(fullQuery)) {
-        score += 70;
+      if (nameNorm == fullQuery || nameWithBrandNorm == fullQuery) {
+        score += 125;
+        phraseSignal = 0.25;
+      } else if (nameNorm.startsWith(fullQuery) ||
+          nameWithBrandNorm.startsWith(fullQuery)) {
+        score += 78;
+        phraseSignal = 0.22;
+      } else if (aliasNorm.isNotEmpty &&
+          (' $aliasNorm ').contains(' $fullQuery ')) {
+        score += 72;
+        phraseSignal = 0.22;
       } else if (nameNorm.contains(fullQuery)) {
-        score += 35;
+        score += 42;
+        phraseSignal = 0.16;
       } else if (fullNorm.contains(fullQuery)) {
-        score += 25;
+        score += 28;
+        phraseSignal = 0.12;
       }
     }
 
-    // 2. Primary food token matching (heaviest weight, preferring whole-word matches)
+    // 2. Primary food token matching + explicit brand token bonus
     final primary = profile.primaryTokens;
     var primaryMatched = 0;
+    var namePrimaryMatched = 0;
+    var brandMatched = 0;
     for (var i = 0; i < primary.length; i++) {
       final token = primary[i];
+      final inBrand = brandWords.contains(token);
+      if (inBrand) {
+        brandMatched++;
+        score += 45;
+      }
+
       if (nameWords.contains(token)) {
         primaryMatched++;
-        score += 50;
+        namePrimaryMatched++;
+        score += 52;
         if (i == 0 && (firstWord == token || firstWordStem == token)) {
-          score += 18;
+          score += 20;
         }
+      } else if (inBrand) {
+        primaryMatched++;
+        score += 46;
+      } else if (aliasWords.contains(token)) {
+        primaryMatched++;
+        score += 42;
       } else if (fullWords.contains(token)) {
         primaryMatched++;
-        score += 38;
-      } else if (nameWords.any((w) => w.startsWith(token))) {
+        score += 34;
+      } else if (token.length >= 3 &&
+          nameWords.any((w) => w.startsWith(token))) {
         primaryMatched++;
-        score += 26;
-      } else if (fullWords.any((w) => w.startsWith(token))) {
+        score += 24;
+      } else if (token.length >= 4 &&
+          fullWords.any((w) => w.startsWith(token))) {
         primaryMatched++;
-        score += 18;
-      } else if (token.length >= 3 && fullNorm.contains(token)) {
+        score += 16;
+      } else if (token.length >= 4 && fullNorm.contains(token)) {
         primaryMatched++;
-        score += 8;
+        score += 6;
       }
     }
 
+    double coverage = 0.0;
     if (primary.isNotEmpty) {
-      if (primaryMatched == 0) return 0;
-      score += ((primaryMatched * 60) / primary.length).round();
+      if (primaryMatched == 0) {
+        return ScoredFoodItem(item: item, rawScore: 0, matchScore: 0.0);
+      }
+      coverage = primaryMatched / primary.length;
+      score += (coverage * 70).round();
+      final missingPrimary = primary.length - primaryMatched;
+      score -= missingPrimary * 28;
     }
 
-    // 3. Soft nutritional/preparation modifier scoring
+    // 3. Excess unmatched token penalty on candidate display name
+    final queryStemSet = <String>{
+      ...profile.primaryTokens,
+      ...profile.modifierTokens,
+      for (final t in profile.allTokens) TextNormalizer.stemToken(t),
+      ...profile.allTokens,
+    };
+    var excessPenalty = 0;
+    var excessFoodNouns = 0;
+    for (final word in nameNorm.split(' ')) {
+      if (word.isEmpty ||
+          TextNormalizer.pureStopwords.contains(word) ||
+          RegExp(r'^\d+$').hasMatch(word)) {
+        continue;
+      }
+      final stem = TextNormalizer.stemToken(word);
+      if (queryStemSet.contains(word) || queryStemSet.contains(stem)) {
+        continue;
+      }
+      if (TextNormalizer.modifierTokens.contains(word) ||
+          TextNormalizer.modifierTokens.contains(stem) ||
+          _preparationExtraWords.contains(word) ||
+          _preparationExtraWords.contains(stem)) {
+        excessPenalty += 2;
+      } else {
+        excessFoodNouns++;
+        excessPenalty += 12;
+      }
+    }
+    score -= math.min(excessPenalty, 42);
+
+    // 4. Soft nutritional/preparation modifier scoring
     final modifiers = profile.modifierTokens;
+    var modifierDelta = 0.0;
     for (final mod in modifiers) {
       if (mod == 'com' || mod == 'sem') continue;
       if (nameWords.contains(mod)) {
         score += 22;
+        modifierDelta += 0.04;
       } else if (fullWords.contains(mod)) {
         score += 16;
+        modifierDelta += 0.03;
       } else if (mod.length >= 3 && fullNorm.contains(mod)) {
         score += 8;
+        modifierDelta += 0.01;
       }
     }
 
-    // 4. Nutritional polarity scoring (`sem pele` vs `com pele`, `sem acucar`, `com casca`)
+    // 5. Nutritional polarity scoring (`sem pele` vs `com pele`, `sem acucar`, `com casca`)
     for (final target in profile.negatedModifiers) {
       if (fullNorm.contains('sem $target')) {
         score += 28;
+        modifierDelta += 0.06;
       } else if (fullNorm.contains('com $target')) {
-        score -= 32;
+        score -= 36;
+        modifierDelta -= 0.18;
       }
     }
     for (final target in profile.affirmedModifiers) {
       if (fullNorm.contains('com $target')) {
         score += 24;
+        modifierDelta += 0.05;
       } else if (fullNorm.contains('sem $target')) {
         score -= 22;
+        modifierDelta -= 0.10;
       }
     }
 
-    // 5. Ready-to-eat tie-breaker when user did not explicitly request raw (`cru`/`crua`)
+    // 6. Ready-to-eat tie-breaker when user did not explicitly request raw (`cru`/`crua`)
     final wantsRaw =
         modifiers.contains('cru') || modifiers.contains('crua');
     if (!wantsRaw) {
@@ -227,12 +398,31 @@ class FoodRepositoryImpl implements FoodRepository {
       }
     }
 
-    // 6. User custom food priority over TACO when relevance is comparable
-    if (item.source != FoodSource.taco) {
-      score += 14;
+    // Compute normalized matchScore in [0.0, 1.0]
+    double normScore;
+    if (primary.isNotEmpty) {
+      final namePrecision = namePrimaryMatched / primary.length;
+      final brandBoost = brandMatched > 0 ? 0.14 : 0.0;
+      final excessNormPenalty = math.min(excessFoodNouns * 0.06, 0.24);
+      final effectivePhrase = phraseSignal > 0
+          ? phraseSignal
+          : (namePrecision * 0.20);
+      normScore =
+          (coverage * 0.62) +
+          effectivePhrase +
+          brandBoost +
+          modifierDelta.clamp(-0.20, 0.12) -
+          excessNormPenalty;
+    } else {
+      normScore = (score / 120.0);
     }
 
-    return score;
+    final clampedNorm = (normScore.clamp(0.0, 1.0) * 100).round() / 100.0;
+    return ScoredFoodItem(
+      item: item,
+      rawScore: score,
+      matchScore: clampedNorm,
+    );
   }
 
   @override
