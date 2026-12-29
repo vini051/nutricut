@@ -66,14 +66,35 @@ class AppDatabase {
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-    if (oldVersion < 2) {
-      // Force TACO dataset re-sync so coffee/infusion bioavailable macros
-      // update cleanly on existing installations without altering user data.
+    if (oldVersion < 3) {
+      // Force full TACO v3 dataset refresh on existing installations without
+      // touching meal_logs, saved_meals, user_settings, or user custom foods.
       await db.delete(
         'app_meta',
         where: 'key = ?',
         whereArgs: ['taco_seed_version'],
       );
+
+      // Re-normalize existing custom/OpenFoodFacts search indexes so the new
+      // punctuation-stripping TextNormalizer applies to user-saved foods too.
+      final customRows = await db.query(
+        'foods',
+        where: 'source != ?',
+        whereArgs: [FoodSource.taco.key],
+      );
+      if (customRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final row in customRows) {
+          final item = FoodItem.fromDbMap(row);
+          batch.update(
+            'foods',
+            {'normalized_search': item.normalizedSearchIndex},
+            where: 'id = ?',
+            whereArgs: [item.id],
+          );
+        }
+        await batch.commit(noResult: true);
+      }
     }
   }
 
@@ -213,6 +234,14 @@ class AppDatabase {
 
     final rawFoods = (decoded['foods'] as List<dynamic>? ?? []);
     await db.transaction((txn) async {
+      // Purge stale TACO rows only (never touches custom/OpenFoodFacts foods,
+      // meal_logs, saved_meals, or user_settings) to prevent ghost duplicates
+      // when official UNICAMP TACO IDs change across dataset versions.
+      await txn.delete(
+        'foods',
+        where: 'source = ?',
+        whereArgs: [FoodSource.taco.key],
+      );
       final batch = txn.batch();
       for (final raw in rawFoods) {
         final item = FoodItem.fromTacoAssetJson(raw as Map<String, dynamic>);

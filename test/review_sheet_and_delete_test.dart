@@ -172,7 +172,7 @@ void main() {
     expect(result!.deleteRequested, isTrue);
   });
 
-  testWidgets('ReviewItemsSheet renders visual badges for CUSTOM, TACO, OPEN_FOOD_FACTS, and AI_ESTIMATE sources', (tester) async {
+  testWidgets('ReviewItemsSheet renders visual badges for all 5 sources including WEB_SEARCH', (tester) async {
     final items = [
       sampleChicken(grams: 100).copyWith(
         tempId: 'c1',
@@ -188,6 +188,11 @@ void main() {
         tempId: 'o1',
         name: 'YoPRO Morango',
         nutritionSource: NutritionDataSource.openFoodFacts,
+      ),
+      sampleChicken(grams: 100).copyWith(
+        tempId: 'w1',
+        name: 'Tacacá Paraense',
+        nutritionSource: NutritionDataSource.webSearch,
       ),
       sampleChicken(grams: 100).copyWith(
         tempId: 'a1',
@@ -214,11 +219,11 @@ void main() {
     expect(find.byKey(const Key('source_badge_TACO')), findsOneWidget);
     expect(find.text('TACO'), findsOneWidget);
 
-    // Scroll down for items 3 and 4
+    // Scroll down incrementally for items 3, 4 and 5
     final list = find.byType(Scrollable).first;
     await tester.scrollUntilVisible(
-      find.byKey(const Key('source_badge_AI_ESTIMATE')),
-      200,
+      find.byKey(const Key('source_badge_OPEN_FOOD_FACTS')),
+      150,
       scrollable: list,
     );
     await tester.pumpAndSettle();
@@ -228,6 +233,24 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('OpenFoodFacts'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('source_badge_WEB_SEARCH')),
+      150,
+      scrollable: list,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('source_badge_WEB_SEARCH')), findsOneWidget);
+    expect(find.text('Pesquisa Web'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('source_badge_AI_ESTIMATE')),
+      150,
+      scrollable: list,
+    );
+    await tester.pumpAndSettle();
+
     expect(find.byKey(const Key('source_badge_AI_ESTIMATE')), findsOneWidget);
     expect(find.text('Estimativa IA'), findsOneWidget);
   });

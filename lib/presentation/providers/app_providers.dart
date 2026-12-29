@@ -12,6 +12,7 @@ import 'package:nutricut/data/remote/gemini_service.dart';
 import 'package:nutricut/data/remote/github_sync_service.dart';
 import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/data/remote/web_nutrition_search_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
 import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
@@ -61,10 +62,17 @@ final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(
   (ref) => OpenFoodFactsService(),
 );
 
+final webNutritionSearchServiceProvider = Provider<WebNutritionSearchService>(
+  (ref) => GeminiWebNutritionSearchService(
+    secureStorage: ref.watch(secureStorageProvider),
+  ),
+);
+
 final nutritionLookupServiceProvider = Provider<NutritionLookupService>(
   (ref) => NutritionLookupService(
     foodRepo: ref.watch(foodRepositoryProvider),
     openFoodFacts: ref.watch(openFoodFactsServiceProvider),
+    webSearch: ref.watch(webNutritionSearchServiceProvider),
   ),
 );
 

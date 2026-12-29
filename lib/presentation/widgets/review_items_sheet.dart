@@ -925,6 +925,9 @@ class _NutritionSourceBadge extends StatelessWidget {
       case NutritionDataSource.openFoodFacts:
         accent = isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0D9488);
         icon = Icons.qr_code_2_rounded;
+      case NutritionDataSource.webSearch:
+        accent = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+        icon = Icons.public_rounded;
       case NutritionDataSource.aiEstimate:
         accent = isDark ? AppTheme.amber : const Color(0xFFD97706);
         icon = Icons.auto_awesome_outlined;

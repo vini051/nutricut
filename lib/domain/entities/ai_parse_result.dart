@@ -2,11 +2,13 @@ import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
 /// Origin of the nutritional values attached to a draft item in review.
-/// Matches the Agentic RAG source precedence: CUSTOM > TACO > OPEN_FOOD_FACTS > AI_ESTIMATE.
+/// Matches the 5-tier Agentic RAG source precedence:
+/// CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH > AI_ESTIMATE.
 enum NutritionDataSource {
   custom('CUSTOM', 'Base Pessoal'),
   taco('TACO', 'TACO'),
   openFoodFacts('OPEN_FOOD_FACTS', 'OpenFoodFacts'),
+  webSearch('WEB_SEARCH', 'Pesquisa Web'),
   aiEstimate('AI_ESTIMATE', 'Estimativa IA');
 
   const NutritionDataSource(this.apiValue, this.displayLabel);
@@ -27,6 +29,11 @@ enum NutritionDataSource {
     }
     if (normalized.contains('OPEN_FOOD') || normalized.contains('OFF')) {
       return NutritionDataSource.openFoodFacts;
+    }
+    if (normalized.contains('WEB') ||
+        normalized.contains('SEARCH') ||
+        normalized.contains('TBCA')) {
+      return NutritionDataSource.webSearch;
     }
     return NutritionDataSource.aiEstimate;
   }

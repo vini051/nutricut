@@ -1,5 +1,6 @@
 import 'package:nutricut/core/utils/text_normalizer.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/data/remote/web_nutrition_search_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
@@ -63,48 +64,35 @@ class NutritionQueryResult {
       };
 }
 
-/// Hybrid Agentic RAG lookup engine backing Gemini's `lookup_nutrition_data` tool.
+/// Hybrid 4-layer Agentic RAG lookup engine backing Gemini's `lookup_nutrition_data` tool.
 ///
-/// Runs all queries in parallel across 2 layers:
-/// 1. Local SQLite (instant, accent-insensitive): separates user `CUSTOM` foods
-///    and local `TACO` table entries (top 3 each).
-/// 2. Open Food Facts Brasil (short 4s timeout): consulted in parallel whenever
-///    the query lacks a strong local match or looks like a branded/packaged item.
+/// Runs all queries in parallel through a strict cost- and latency-aware cascade:
+/// 1. Local SQLite `CUSTOM` (instant, user-saved foods & scanned labels).
+/// 2. Local SQLite `TACO` (instant, complete 597+ UNICAMP TACO catalog + cutting staples).
+/// 3. `OPEN_FOOD_FACTS` Brasil (short 4s timeout): consulted ONLY when local search
+///    lacks a strong match or query looks like a branded/packaged item.
+/// 4. `WEB_SEARCH` (verified Google Search Grounding, 8s timeout): consulted ONLY when
+///    Layers 1–3 returned no strong local match AND Open Food Facts returned no product.
+/// 5. If all 4 layers yield nothing, Gemini falls back honestly to `AI_ESTIMATE`.
 class NutritionLookupService {
   final FoodRepository _foodRepo;
   final OpenFoodFactsService _openFoodFacts;
+  final WebNutritionSearchService? _webSearch;
   final Duration _openFoodFactsTimeout;
-
-  static const Set<String> _ptStopWords = {
-    'de',
-    'da',
-    'do',
-    'das',
-    'dos',
-    'com',
-    'sem',
-    'em',
-    'no',
-    'na',
-    'nos',
-    'nas',
-    'e',
-    'ou',
-    'ao',
-    'a',
-    'o',
-    'um',
-    'uma',
-    'tipo',
-  };
+  final Duration _webSearchTimeout;
 
   NutritionLookupService({
     required this._foodRepo,
     required this._openFoodFacts,
+    this._webSearch,
     this._openFoodFactsTimeout = const Duration(seconds: 4),
+    this._webSearchTimeout = const Duration(seconds: 8),
   });
 
-  Future<Map<String, dynamic>> lookupBatch(List<String> rawQueries) async {
+  Future<Map<String, dynamic>> lookupBatch(
+    List<String> rawQueries, {
+    String? model,
+  }) async {
     final cleanQueries = <String>[];
     final seen = <String>{};
     for (final q in rawQueries) {
@@ -120,39 +108,23 @@ class NutritionLookupService {
     }
 
     final results = await Future.wait(
-      cleanQueries.map(lookupSingle),
+      cleanQueries.map((q) => lookupSingle(q, model: model)),
     );
 
     return {
-      'precedence': 'CUSTOM > TACO > OPEN_FOOD_FACTS > AI_ESTIMATE',
+      'precedence': 'CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH > AI_ESTIMATE',
       'results': results.map((r) => r.toToolJson()).toList(),
     };
   }
 
-  Future<NutritionQueryResult> lookupSingle(String query) async {
-    // Layer 1: Instant local SQLite lookup (CUSTOM + TACO)
-    var localMatches = await _foodRepo.searchFoods(query, limit: 18);
+  Future<NutritionQueryResult> lookupSingle(
+    String query, {
+    String? model,
+  }) async {
+    final profile = TextNormalizer.extractSearchTokens(query);
 
-    // Token-relaxed retry if exact multi-word phrasing missed a TACO/CUSTOM item
-    final normalizedQuery = TextNormalizer.normalize(query);
-    final coreTokens = normalizedQuery
-        .split(' ')
-        .where((t) => t.length > 1 && !_ptStopWords.contains(t))
-        .toList();
-
-    if (localMatches.isEmpty && coreTokens.length > 1) {
-      localMatches = await _foodRepo.searchFoods(
-        coreTokens.join(' '),
-        limit: 18,
-      );
-      if (localMatches.isEmpty && coreTokens.length >= 2) {
-        // Try first two core tokens (e.g., "cafe preto coado natural" -> "cafe preto")
-        localMatches = await _foodRepo.searchFoods(
-          '${coreTokens[0]} ${coreTokens[1]}',
-          limit: 12,
-        );
-      }
-    }
+    // Layer 1 & 2: Instant local SQLite lookup (CUSTOM + TACO) with smart token scoring
+    final localMatches = await _foodRepo.searchFoods(query, limit: 18);
 
     final customCandidates = <NutritionLookupCandidate>[];
     final tacoCandidates = <NutritionLookupCandidate>[];
@@ -170,15 +142,15 @@ class NutritionLookupService {
     }
 
     final hasStrongLocalMatch = _hasStrongLocalMatch(
-      coreTokens: coreTokens,
+      profile: profile,
       localItems: localMatches,
     );
+    final looksBranded = _looksLikeBrandedProduct(query, localMatches);
 
-    // Layer 2: Open Food Facts Brasil when no strong local match exists or
-    // query appears to reference a branded/packaged product (2+ distinctive words
-    // not fully covered by TACO/CUSTOM).
+    // Layer 3: Open Food Facts Brasil when no strong local match exists or
+    // query appears to reference a branded/packaged product.
     final offCandidates = <NutritionLookupCandidate>[];
-    if (!hasStrongLocalMatch || _looksLikeBrandedProduct(query, localMatches)) {
+    if (!hasStrongLocalMatch || looksBranded) {
       final offItems = await _openFoodFacts.searchProductsBrazil(
         query,
         pageSize: 3,
@@ -191,26 +163,65 @@ class NutritionLookupService {
       }
     }
 
-    // Return ordered strictly by precedence: CUSTOM > TACO > OPEN_FOOD_FACTS
+    // Layer 4: Verified Web Search Grounding (TBCA/USDA/official sources) ONLY
+    // when Layers 1-3 missed (no strong local match AND no Open Food Facts hit).
+    final webCandidates = <NutritionLookupCandidate>[];
+    final webSearch = _webSearch;
+    if (webSearch != null && !hasStrongLocalMatch && offCandidates.isEmpty) {
+      final grounded = await webSearch.searchNutrition(
+        query,
+        model: model,
+        timeout: _webSearchTimeout,
+      );
+      webCandidates.addAll(grounded.take(2));
+    }
+
+    // Return ordered strictly by precedence:
+    // CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH
     return NutritionQueryResult(
       query: query,
       candidates: [
         ...customCandidates,
         ...tacoCandidates,
         ...offCandidates,
+        ...webCandidates,
       ],
     );
   }
 
+  /// Checks whether the top local candidate covers ALL primary food tokens
+  /// without a nutritional polarity contradiction (e.g., `sem acucar` vs `com acucar`).
+  ///
+  /// Discard/serving words (like `casca` in `"jabuticaba com casca"` when TACO
+  /// stores `"Jabuticaba, crua"`) do NOT break strong local matches.
   bool _hasStrongLocalMatch({
-    required List<String> coreTokens,
+    required SearchTokenProfile profile,
     required List<FoodItem> localItems,
   }) {
-    if (localItems.isEmpty || coreTokens.isEmpty) return false;
+    if (localItems.isEmpty || profile.isEmpty) return false;
     final top = localItems.first;
-    final haystack = top.normalizedSearchIndex;
-    final matched = coreTokens.where((t) => haystack.contains(t)).length;
-    return matched == coreTokens.length;
+    final topNorm = top.normalizedSearchIndex;
+    final topWords = TextNormalizer.tokenizeStemmedWords(topNorm);
+
+    final requiredTokens = profile.primaryTokens.isNotEmpty
+        ? profile.primaryTokens
+        : profile.modifierTokens;
+    if (requiredTokens.isEmpty) return false;
+
+    for (final token in requiredTokens) {
+      final matched = topWords.contains(token) ||
+          (token.length >= 4 && topWords.any((w) => w.startsWith(token)));
+      if (!matched) return false;
+    }
+
+    // Reject strong match if top local item contradicts explicit polarity
+    for (final negated in profile.negatedModifiers) {
+      if (topNorm.contains('com $negated') &&
+          !topNorm.contains('sem $negated')) {
+        return false;
+      }
+    }
+    return true;
   }
 
   bool _looksLikeBrandedProduct(String query, List<FoodItem> localItems) {

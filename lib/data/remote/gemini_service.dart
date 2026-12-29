@@ -46,7 +46,7 @@ class GeminiService {
         {
           'name': nutritionLookupToolName,
           'description':
-              'Consulta valores nutricionais reais (por 100g/100ml) na base pessoal do usuário (CUSTOM), na Tabela TACO local (TACO) e no Open Food Facts Brasil (OPEN_FOOD_FACTS).',
+              'Consulta valores nutricionais reais (por 100g/100ml) em cascata: base pessoal (CUSTOM) > Tabela TACO completa (TACO) > Open Food Facts Brasil (OPEN_FOOD_FACTS) > pesquisa web verificada TBCA/USDA (WEB_SEARCH). Envie sempre nomes canônicos limpos do alimento base em português (ex: "jabuticaba", "peito de frango grelhado", "arroz branco cozido"), mantendo adjetivos de preparo/descarte como "sem caroço" ou "com casca" apenas para o cálculo da porção consumida.',
           'parameters': {
             'type': 'OBJECT',
             'properties': {
@@ -54,7 +54,7 @@ class GeminiService {
                 'type': 'ARRAY',
                 'items': {'type': 'STRING'},
                 'description':
-                    'Lista de termos de busca em português para cada alimento, bebida ou ingrediente identificado.',
+                    'Lista de nomes canônicos limpos em português para cada alimento, bebida ou ingrediente base identificado (ex: ["jabuticaba", "arroz branco cozido", "peito de frango grelhado"]).',
               },
             },
             'required': ['queries'],
@@ -104,9 +104,15 @@ class GeminiService {
             },
             'source': {
               'type': 'STRING',
-              'enum': ['CUSTOM', 'TACO', 'OPEN_FOOD_FACTS', 'AI_ESTIMATE'],
+              'enum': [
+                'CUSTOM',
+                'TACO',
+                'OPEN_FOOD_FACTS',
+                'WEB_SEARCH',
+                'AI_ESTIMATE',
+              ],
               'description':
-                  'Fonte exata dos valores nutricionais escolhidos (precedência: CUSTOM > TACO > OPEN_FOOD_FACTS > AI_ESTIMATE).',
+                  'Fonte exata dos valores nutricionais escolhidos (precedência: CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH > AI_ESTIMATE).',
             },
             'kcal_per_100g': {'type': 'NUMBER'},
             'protein_per_100g': {'type': 'NUMBER'},
@@ -198,8 +204,8 @@ Você é o motor nutricional estruturado do aplicativo NutriCut.
 $inputModeInstruction
 
 Diretrizes arquiteturais obrigatórias:
-1. Ferramenta obrigatória: Antes de gerar o JSON final, chame obrigatoriamente a ferramenta `$nutritionLookupToolName` enviando em `queries` todos os alimentos, bebidas e ingredientes distintos identificados.
-2. Precedência estrita de fonte: Utilize os valores nutricionais por 100g/100ml retornados por `$nutritionLookupToolName` seguindo rigorosamente a prioridade `CUSTOM` > `TACO` > `OPEN_FOOD_FACTS`, marcando o campo `source` de cada item com a fonte correspondente. Utilize conhecimento paramétrico próprio (`AI_ESTIMATE`) somente como último fallback quando nenhum candidato compatível for retornado.
+1. Ferramenta obrigatória: Antes de gerar o JSON final, chame obrigatoriamente a ferramenta `$nutritionLookupToolName` enviando em `queries` nomes canônicos limpos dos alimentos, bebidas e ingredientes base identificados (separe detalhes de descarte ou porção apenas para o cálculo de gramatura).
+2. Precedência estrita de fonte: Utilize os valores nutricionais por 100g/100ml retornados por `$nutritionLookupToolName` seguindo rigorosamente a prioridade `CUSTOM` > `TACO` > `OPEN_FOOD_FACTS` > `WEB_SEARCH`, marcando o campo `source` exatamente com a fonte retornada pela ferramenta. Utilize conhecimento paramétrico próprio (`AI_ESTIMATE`) somente como 5º e último fallback quando nenhum candidato compatível for retornado.
 3. Porções e receitas proporcionais: Converta medidas caseiras para gramas ou ml realistas. Quando o usuário narrar uma receita completa (lista total de ingredientes) e informar a fração, percentual ou número de fatias consumidas (ex: 1/4, 30%, 1 fatia de 6), calcule e retorne a gramatura proporcional exata efetivamente consumida de cada ingrediente.
 4. Transcrição: Para áudio, transcreva literalmente palavra por palavra o que o usuário disse em `verbatim_transcript`; para foto/texto, descreva em 1 frase curta.
 5. Período da refeição: Defina `suggested_meal_type` (breakfast, lunch, snack, dinner, supper) pelo contexto; se não for informado, use "$suggestedDefaultMealType" (horário atual: $hhmm).
@@ -262,6 +268,7 @@ Diretrizes arquiteturais obrigatórias:
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
+    final verifiedToolSources = <NutritionDataSource>{};
     final data = await _executeStructuredConversation(
       operation: 'audio_meal',
       apiKey: apiKey,
@@ -286,12 +293,14 @@ Diretrizes arquiteturais obrigatórias:
       ],
       responseSchema: _mealExtractionSchema,
       enableNutritionTool: _nutritionLookup != null,
+      verifiedToolSourcesOut: verifiedToolSources,
     );
 
     return _mapMealParseResult(
       data,
       inputSource: 'audio_ai',
       fallbackTime: refTime,
+      verifiedToolSources: verifiedToolSources,
     );
   }
 
@@ -308,6 +317,7 @@ Diretrizes arquiteturais obrigatórias:
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
+    final verifiedToolSources = <NutritionDataSource>{};
     final data = await _executeStructuredConversation(
       operation: 'dish_photo',
       apiKey: apiKey,
@@ -332,12 +342,14 @@ Diretrizes arquiteturais obrigatórias:
       ],
       responseSchema: _mealExtractionSchema,
       enableNutritionTool: _nutritionLookup != null,
+      verifiedToolSourcesOut: verifiedToolSources,
     );
 
     return _mapMealParseResult(
       data,
       inputSource: 'vision_ai',
       fallbackTime: refTime,
+      verifiedToolSources: verifiedToolSources,
     );
   }
 
@@ -406,6 +418,7 @@ Regras obrigatórias:
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
+    final verifiedToolSources = <NutritionDataSource>{};
     final data = await _executeStructuredConversation(
       operation: 'text_fallback',
       apiKey: apiKey,
@@ -421,12 +434,14 @@ Regras obrigatórias:
       ],
       responseSchema: _mealExtractionSchema,
       enableNutritionTool: _nutritionLookup != null,
+      verifiedToolSourcesOut: verifiedToolSources,
     );
 
     return _mapMealParseResult(
       data,
       inputSource: 'text_ai',
       fallbackTime: refTime,
+      verifiedToolSources: verifiedToolSources,
     );
   }
 
@@ -441,6 +456,7 @@ Regras obrigatórias:
     required List<Map<String, dynamic>> userParts,
     required Map<String, dynamic> responseSchema,
     required bool enableNutritionTool,
+    Set<NutritionDataSource>? verifiedToolSourcesOut,
     Duration timeout = const Duration(seconds: 60),
   }) async {
     final cleanModel = model.trim().isEmpty
@@ -574,7 +590,23 @@ Regras obrigatórias:
               final rawQueries = (args['queries'] as List<dynamic>? ?? const [])
                   .map((e) => e.toString())
                   .toList();
-              toolOutput = await lookup.lookupBatch(rawQueries);
+              toolOutput = await lookup.lookupBatch(
+                rawQueries,
+                model: cleanModel,
+              );
+              if (verifiedToolSourcesOut != null) {
+                final results = toolOutput['results'] as List<dynamic>? ?? const [];
+                for (final res in results.whereType<Map<String, dynamic>>()) {
+                  final cands = res['candidates'] as List<dynamic>? ?? const [];
+                  for (final cand in cands.whereType<Map<String, dynamic>>()) {
+                    verifiedToolSourcesOut.add(
+                      NutritionDataSource.fromApiValue(
+                        cand['source'] as String?,
+                      ),
+                    );
+                  }
+                }
+              }
             } else {
               toolOutput = {
                 'error': 'Ferramenta desconhecida: $fnName',
@@ -767,6 +799,7 @@ Regras obrigatórias:
     Map<String, dynamic> data, {
     required String inputSource,
     required DateTime fallbackTime,
+    Set<NutritionDataSource>? verifiedToolSources,
   }) {
     final rawItems = (data['items'] as List<dynamic>? ?? []);
     final items = <DraftMealItem>[];
@@ -777,9 +810,16 @@ Regras obrigatórias:
       if (name.isEmpty) continue;
       final grams = _safeDouble(map['estimated_grams'], fallback: 100)
           .clamp(1.0, 5000.0);
-      final nutritionSource = NutritionDataSource.fromApiValue(
+      var nutritionSource = NutritionDataSource.fromApiValue(
         map['source'] as String?,
       );
+      // Anti-hallucination guard: never display a verified Pesquisa Web badge
+      // unless lookup_nutrition_data genuinely returned a grounded WEB_SEARCH candidate.
+      if (nutritionSource == NutritionDataSource.webSearch &&
+          verifiedToolSources != null &&
+          !verifiedToolSources.contains(NutritionDataSource.webSearch)) {
+        nutritionSource = NutritionDataSource.aiEstimate;
+      }
       items.add(
         DraftMealItem(
           tempId: _uuid.v4(),
@@ -795,7 +835,8 @@ Regras obrigatórias:
           nutritionSource: nutritionSource,
           canSaveAsCustomFood:
               nutritionSource == NutritionDataSource.aiEstimate ||
-              nutritionSource == NutritionDataSource.openFoodFacts,
+              nutritionSource == NutritionDataSource.openFoodFacts ||
+              nutritionSource == NutritionDataSource.webSearch,
         ),
       );
     }
