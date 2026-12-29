@@ -159,20 +159,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       }
     } catch (e) {
-      // Preserve audio buffer so user can retry in 1 tap without re-recording!
-      ref.read(pendingAiInputProvider.notifier).preserve(
-            PendingAiInput(
-              kind: PendingAiInputKind.audio,
-              bytes: bytes,
-              mimeType: mimeType,
-              audioDuration: duration,
-              errorMessage: e is AppException ? e.message : e.toString(),
-              failedAt: DateTime.now(),
-            ),
-          );
+      final isDomainValidation =
+          e is AppException && e.type == AppErrorType.validation;
+      if (isDomainValidation) {
+        ref.read(pendingAiInputProvider.notifier).clear();
+      } else {
+        // Preserve audio buffer so user can retry in 1 tap without re-recording!
+        ref.read(pendingAiInputProvider.notifier).preserve(
+              PendingAiInput(
+                kind: PendingAiInputKind.audio,
+                bytes: bytes,
+                mimeType: mimeType,
+                audioDuration: duration,
+                errorMessage: e is AppException ? e.message : e.toString(),
+                failedAt: DateTime.now(),
+              ),
+            );
+      }
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        _showErrorSnackBar(e);
+        if (isDomainValidation) {
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          _showErrorSnackBar(e);
+        }
       }
     }
   }
@@ -361,6 +374,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required Uint8List bytes,
     required bool isLabelMode,
     String mimeType = 'image/jpeg',
+    String? initialBarcode,
   }) async {
     final settings = await ref.read(settingsProvider.future);
     if (!mounted) return;
@@ -393,6 +407,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         final savedResult = await NutritionLabelEditorSheet.show(
           context,
           prefilled: ocr,
+          initialBarcode: initialBarcode,
         );
         if (savedResult != null && mounted) {
           await ref.read(foodRepositoryProvider).saveFood(savedResult.food);
@@ -458,23 +473,75 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       }
     } catch (e) {
-      // Preserve captured photo bytes so user can retry in 1 tap on 503/offline
-      ref.read(pendingAiInputProvider.notifier).preserve(
-            PendingAiInput(
-              kind: isLabelMode
-                  ? PendingAiInputKind.labelPhoto
-                  : PendingAiInputKind.dishPhoto,
-              bytes: bytes,
-              mimeType: mimeType,
-              errorMessage: e is AppException ? e.message : e.toString(),
-              failedAt: DateTime.now(),
-            ),
-          );
+      final isDomainValidation =
+          e is AppException && e.type == AppErrorType.validation;
+      if (isDomainValidation) {
+        ref.read(pendingAiInputProvider.notifier).clear();
+      } else {
+        // Preserve captured photo bytes so user can retry in 1 tap on 503/offline
+        ref.read(pendingAiInputProvider.notifier).preserve(
+              PendingAiInput(
+                kind: isLabelMode
+                    ? PendingAiInputKind.labelPhoto
+                    : PendingAiInputKind.dishPhoto,
+                bytes: bytes,
+                mimeType: mimeType,
+                errorMessage: e is AppException ? e.message : e.toString(),
+                failedAt: DateTime.now(),
+              ),
+            );
+      }
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        _showErrorSnackBar(e);
+        if (isDomainValidation) {
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          _showErrorSnackBar(e);
+        }
       }
     }
+  }
+
+  /// Launches the nutrition label photo OCR flow directly (used when the user
+  /// taps "Ler rótulo com IA" from BarcodeScannerScreen's not-found panel).
+  Future<void> _startDirectLabelPhotoFlow({String? initialBarcode}) async {
+    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+    if (!hasKey) {
+      if (mounted) _showMissingGeminiKeySnackBar();
+      return;
+    }
+    if (!mounted) return;
+
+    final usesCamera = !_isDesktop;
+    if (usesCamera) {
+      final granted = await PermissionService.ensureCameraPermission(context);
+      if (!granted || !mounted) return;
+    }
+
+    final XFile? file;
+    try {
+      file = await _imagePicker.pickImage(
+        source: usesCamera ? ImageSource.camera : ImageSource.gallery,
+        imageQuality: 82,
+        maxWidth: 1600,
+      );
+    } catch (e) {
+      if (mounted) _showErrorSnackBar(e);
+      return;
+    }
+    if (file == null || !mounted) return;
+
+    final bytes = await file.readAsBytes();
+    if (!mounted) return;
+
+    await _submitPhotoToGemini(
+      bytes: bytes,
+      isLabelMode: true,
+      initialBarcode: initialBarcode,
+    );
   }
 
   /// 1-tap retry for preserved audio or photo payload after transient/503 failure.
@@ -529,8 +596,25 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         final granted = await PermissionService.ensureCameraPermission(context);
         if (!granted || !mounted) return;
       }
-      final food = await BarcodeScannerScreen.open(context);
-      if (food == null || !mounted) return;
+      final outcome = await BarcodeScannerScreen.open(context);
+      if (outcome == null || !mounted) return;
+
+      if (outcome.action == BarcodeScanAction.scanLabelWithAi) {
+        await _startDirectLabelPhotoFlow(initialBarcode: outcome.barcode);
+        return;
+      }
+
+      final food = outcome.food;
+      if (food == null) return;
+
+      if (outcome.action == BarcodeScanAction.manualFoodCreated &&
+          !outcome.logImmediately) {
+        AppSnackBar.show(
+          context,
+          '${food.name} cadastrado na sua base local!',
+        );
+        return;
+      }
 
       final isFromExternalOff = food.source == FoodSource.openFoodFacts;
       final draft = DraftMealItem.fromFoodItem(
@@ -574,6 +658,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // Entry Quick Edit, Delete (with Undo), and Save Meal as Favorite
   // ---------------------------------------------------------------------------
   Future<void> _editExistingEntry(MealLogEntry entry) async {
+    FoodItem? linkedFood;
+    if (entry.foodId != null && entry.foodId!.isNotEmpty) {
+      linkedFood = await ref.read(foodRepositoryProvider).findById(
+            entry.foodId!,
+          );
+    }
+    if (!mounted) return;
+
+    final resolvedSource = resolveNutritionSourceForLog(
+      entry,
+      linkedFood: linkedFood,
+    );
+
     final draft = DraftMealItem(
       tempId: entry.id,
       foodId: entry.foodId,
@@ -586,6 +683,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       fiberPer100g: entry.fiberPer100g,
       householdMeasureNote: entry.notes,
       source: entry.source,
+      nutritionSource: resolvedSource,
+      canSaveAsCustomFood: false,
+      saveAsCustomFood: false,
     );
 
     final updated = await ReviewItemsSheet.show(
@@ -608,14 +708,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     final edited = updated.items.first;
-    await ref.read(dailyLogsProvider.notifier).updateEntry(
-          entry.copyWith(
-            grams: edited.grams,
-            mealType: updated.mealType,
-          ),
-        );
+    final wasSwapped =
+        edited.foodId != entry.foodId || edited.name != entry.foodName;
+    final updatedEntry = applyEditedDraftToMealLog(
+      original: entry,
+      edited: edited,
+      mealType: updated.mealType,
+    );
+
+    await ref.read(dailyLogsProvider.notifier).updateEntry(updatedEntry);
     if (mounted) {
-      AppSnackBar.show(context, 'Porção atualizada');
+      AppSnackBar.show(
+        context,
+        wasSwapped ? 'Registro atualizado' : 'Porção atualizada',
+      );
     }
   }
 

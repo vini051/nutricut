@@ -66,6 +66,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _brandCtrl;
   late final TextEditingController _categoryCtrl;
+  late final TextEditingController _barcodeCtrl;
   late final TextEditingController _kcalCtrl;
   late final TextEditingController _proteinCtrl;
   late final TextEditingController _carbsCtrl;
@@ -85,6 +86,9 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
     _brandCtrl = TextEditingController(text: e?.brand ?? p?.brand ?? '');
     _categoryCtrl = TextEditingController(
       text: e?.category ?? p?.category ?? 'Embalados',
+    );
+    _barcodeCtrl = TextEditingController(
+      text: e?.barcode ?? widget.initialBarcode ?? '',
     );
     _kcalCtrl = TextEditingController(
       text: e != null
@@ -126,6 +130,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
     _nameCtrl.dispose();
     _brandCtrl.dispose();
     _categoryCtrl.dispose();
+    _barcodeCtrl.dispose();
     _kcalCtrl.dispose();
     _proteinCtrl.dispose();
     _carbsCtrl.dispose();
@@ -147,6 +152,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
     AppHaptics.confirm();
     final existing = widget.existingFood;
     final servingG = _parseNum(_servingGCtrl, fallback: 100).clamp(1.0, 2000.0);
+    final rawBarcode = _barcodeCtrl.text.trim();
     final food = FoodItem(
       id: existing?.id ?? 'custom_${const Uuid().v4()}',
       name: _nameCtrl.text.trim(),
@@ -154,7 +160,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
       category: _categoryCtrl.text.trim().isEmpty
           ? 'Meus Alimentos'
           : _categoryCtrl.text.trim(),
-      barcode: existing?.barcode ?? widget.initialBarcode,
+      barcode: rawBarcode.isEmpty ? null : rawBarcode,
       source: FoodSource.custom,
       kcalPer100g: _parseNum(_kcalCtrl),
       proteinPer100g: _parseNum(_proteinCtrl),
@@ -268,6 +274,18 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
                             ),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const Key('label_editor_barcode_field'),
+                        controller: _barcodeCtrl,
+                        keyboardType: TextInputType.number,
+                        style: AppTheme.tabular(const TextStyle()),
+                        decoration: const InputDecoration(
+                          labelText: 'Código de barras EAN (opcional)',
+                          hintText: 'Ex: 7891000100103',
+                          prefixIcon: Icon(Icons.qr_code_2_rounded, size: 19),
+                        ),
                       ),
                       const SizedBox(height: 16),
                       Text(
