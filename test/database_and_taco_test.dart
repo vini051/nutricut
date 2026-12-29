@@ -271,4 +271,114 @@ void main() {
     expect(allMonthWithTombstones.length, 1);
     expect(allMonthWithTombstones.first.isDeleted, isTrue);
   });
+
+  test(
+    'Phase 3.6 — repeated TACO seeder/upgrade is strictly idempotent (597 TACO + 37 taco_ext_*, coffee 2 kcal / 0g carb, preserves logs & custom foods, creates SQL indexes)',
+    () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('nutricut_idempotent_seed_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+      final dbPath = p.join(tempDir.path, 'idempotent.db');
+
+      final appDb1 = AppDatabase(
+        overrideDbPath: dbPath,
+        tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+      );
+      final foodRepo1 = FoodRepositoryImpl(appDb1);
+      final logRepo1 = MealLogRepositoryImpl(appDb1);
+      final now = DateTime.utc(2026, 12, 29, 10, 0);
+
+      // Insert user custom food and meal log before repeated seed/reopen cycles
+      await foodRepo1.saveFood(
+        FoodItem(
+          id: 'custom_keep_idempotent',
+          name: 'Panqueca Proteica de Aveia',
+          category: 'Meus Alimentos',
+          source: FoodSource.custom,
+          kcalPer100g: 175,
+          proteinPer100g: 14,
+          carbsPer100g: 22,
+          fatPer100g: 3.5,
+          updatedAt: now,
+        ),
+      );
+      await logRepo1.saveEntries([
+        MealLogEntry(
+          id: 'log_keep_idempotent',
+          date: '2026-12-29',
+          mealType: MealType.breakfast,
+          foodId: 'custom_keep_idempotent',
+          foodName: 'Panqueca Proteica de Aveia',
+          grams: 120,
+          kcalPer100g: 175,
+          proteinPer100g: 14,
+          carbsPer100g: 22,
+          fatPer100g: 3.5,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ]);
+
+      // Run repeated forced seeding passes on open DB
+      await appDb1.ensureTacoSeeded(force: true);
+      await appDb1.ensureTacoSeeded(force: true);
+      await appDb1.close();
+
+      // Reopen DB on the same file and run another seed cycle
+      final appDb2 = AppDatabase(
+        overrideDbPath: dbPath,
+        tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+      );
+      addTearDown(appDb2.close);
+      await appDb2.ensureTacoSeeded(force: true);
+
+      final db = await appDb2.database;
+      Future<int> countWhere(String sql) async {
+        final rows = await db.rawQuery(sql);
+        return (rows.first.values.first as num).toInt();
+      }
+
+      final officialCount = await countWhere(
+        "SELECT COUNT(*) FROM foods WHERE source = 'taco' AND id NOT LIKE 'taco_ext_%'",
+      );
+      final extCount = await countWhere(
+        "SELECT COUNT(*) FROM foods WHERE source = 'taco' AND id LIKE 'taco_ext_%'",
+      );
+      final totalTacoCount = await countWhere(
+        "SELECT COUNT(*) FROM foods WHERE source = 'taco'",
+      );
+
+      expect(officialCount, 597);
+      expect(extCount, 37);
+      expect(totalTacoCount, 634);
+
+      // Coffee integrity: 2.0 kcal / 0.0g carbs per 100ml
+      final foodRepo2 = FoodRepositoryImpl(appDb2);
+      final logRepo2 = MealLogRepositoryImpl(appDb2);
+      final coffee = await foodRepo2.findById('taco_471');
+      expect(coffee, isNotNull);
+      expect(coffee!.kcalPer100g, 2.0);
+      expect(coffee.carbsPer100g, 0.0);
+
+      // User custom food and daily log preserved verbatim
+      final keptCustom = await foodRepo2.findById('custom_keep_idempotent');
+      expect(keptCustom?.name, 'Panqueca Proteica de Aveia');
+      final keptLogs = await logRepo2.getLogsForDate('2026-12-29');
+      expect(keptLogs.length, 1);
+      expect(keptLogs.single.id, 'log_keep_idempotent');
+
+      // Composite SQL indexes verified via PRAGMA index_list
+      final foodIndexes = (await db.rawQuery("PRAGMA index_list('foods')"))
+          .map((r) => r['name'] as String)
+          .toSet();
+      final logIndexes = (await db.rawQuery("PRAGMA index_list('meal_logs')"))
+          .map((r) => r['name'] as String)
+          .toSet();
+      expect(foodIndexes, contains('idx_foods_source_deleted'));
+      expect(logIndexes, contains('idx_meal_logs_date_deleted'));
+      expect(logIndexes, contains('idx_meal_logs_food_recent'));
+    },
+  );
 }

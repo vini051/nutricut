@@ -242,15 +242,21 @@ Com base na TBCA (USP):
         isFalse,
       );
 
-      // Query 1: CUSTOM appears before TACO
+      // Query 1: Unified local retrieval returns BOTH CUSTOM and TACO with match_score
       final wheyCandidates =
           (results[1] as Map<String, dynamic>)['candidates'] as List<dynamic>;
       expect(wheyCandidates, isNotEmpty);
-      expect((wheyCandidates.first as Map<String, dynamic>)['source'], 'CUSTOM');
+      expect(
+        wheyCandidates.any((c) => (c as Map<String, dynamic>)['source'] == 'CUSTOM'),
+        isTrue,
+      );
       expect(
         wheyCandidates.any((c) => (c as Map<String, dynamic>)['source'] == 'TACO'),
         isTrue,
       );
+      for (final c in wheyCandidates.cast<Map<String, dynamic>>()) {
+        expect(c['match_score'], isA<num>());
+      }
 
       // Query 2: Coffee resolved cleanly from TACO with 0g carbs
       final coffeeCandidates =
