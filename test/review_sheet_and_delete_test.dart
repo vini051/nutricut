@@ -7,8 +7,10 @@ import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/data/local/app_database.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
+import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
+import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
@@ -705,6 +707,267 @@ void main() {
         expect(
           await appDb.getDirtyPaths(),
           contains(AppConstants.githubCustomFoodsPath),
+        );
+      },
+    );
+  });
+
+  group('Patch Consolidado — Editar Registro swap & ReviewItemsSheet empty-state recovery', () {
+    testWidgets(
+      'Editar Registro shows source badge and Trocar button, swaps saved item preserving exact 5.2g and recalculating Total',
+      (tester) async {
+        final aiDraft = DraftMealItem(
+          tempId: 'log-saved-1',
+          name: 'Molho Estimado IA',
+          grams: 5.2,
+          kcalPer100g: 300,
+          proteinPer100g: 1.0,
+          carbsPer100g: 5.0,
+          fatPer100g: 30.0,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.aiEstimate,
+          canSaveAsCustomFood: false,
+        );
+
+        final customFood = FoodItem(
+          id: 'custom_maionese_1',
+          name: 'Maionese Caseira Light',
+          category: 'Meus Alimentos',
+          source: FoodSource.custom,
+          kcalPer100g: 150,
+          proteinPer100g: 2.0,
+          carbsPer100g: 10.0,
+          fatPer100g: 11.0,
+          updatedAt: DateTime.utc(2026, 12, 29),
+        );
+
+        ReviewConfirmResult? editResult;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () async {
+                      editResult = await ReviewItemsSheet.show(
+                        context,
+                        items: [aiDraft],
+                        mealType: MealType.lunch,
+                        headerBadgeText: 'Editar Porção',
+                        confirmLabel: 'Salvar Alteração',
+                        isEditingExisting: true,
+                        onSearchLocalFoods: (_) async => [customFood],
+                      );
+                    },
+                    child: const Text('Editar Log'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Editar Log'));
+        await tester.pumpAndSettle();
+
+        // Source badge and Trocar button MUST be visible in Editar Registro
+        expect(find.byKey(const Key('source_badge_AI_ESTIMATE')), findsOneWidget);
+        expect(find.byKey(const Key('review_swap_item_log-saved-1')), findsOneWidget);
+        // Initial total: 300 * 5.2 / 100 = 15.6 -> 16 kcal
+        expect(find.text('16 kcal'), findsOneWidget);
+
+        // Tap Trocar -> pick custom food from local SQLite search
+        await tester.tap(find.byKey(const Key('review_swap_item_log-saved-1')));
+        await tester.pumpAndSettle();
+        expect(find.text('A porção atual (5.2g) será mantida.'), findsOneWidget);
+
+        await tester.tap(find.text('Maionese Caseira Light'));
+        await tester.pumpAndSettle();
+
+        // Exact decimal grams 5.2 MUST be preserved, badge updates to Base Pessoal, Total = 150 * 5.2 / 100 = 7.8 -> 8 kcal
+        final gramsField = tester.widget<TextField>(
+          find.byKey(const Key('review_grams_field_log-saved-1')),
+        );
+        expect(gramsField.controller?.text, '5.2');
+        expect(find.byKey(const Key('source_badge_CUSTOM')), findsOneWidget);
+        expect(find.text('8 kcal'), findsOneWidget);
+
+        // Confirm save
+        await tester.tap(find.byKey(const Key('review_confirm_button')));
+        await tester.pumpAndSettle();
+
+        expect(editResult, isNotNull);
+        expect(editResult!.deleteRequested, isFalse);
+        expect(editResult!.items.single.foodId, 'custom_maionese_1');
+        expect(editResult!.items.single.name, 'Maionese Caseira Light');
+        expect(editResult!.items.single.grams, closeTo(5.2, 0.001));
+        expect(editResult!.items.single.nutritionSource, NutritionDataSource.custom);
+      },
+    );
+
+    test(
+      'persisting swapped Editar Registro entry into SQLite preserves exact grams, updates foodId/macros/source, advances updatedAt UTC, and marks month dirty',
+      () async {
+        final appDb = AppDatabase(
+          overrideDbPath: inMemoryDatabasePath,
+          tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+        );
+        addTearDown(appDb.close);
+
+        final logRepo = MealLogRepositoryImpl(appDb);
+        final oldTime = DateTime.utc(2026, 12, 28, 12, 0);
+        final original = MealLogEntry(
+          id: 'log-swap-persist-1',
+          date: '2026-12-29',
+          mealType: MealType.lunch,
+          foodId: null,
+          foodName: 'Molho Estimado IA',
+          grams: 5.2,
+          kcalPer100g: 300,
+          proteinPer100g: 1,
+          carbsPer100g: 5,
+          fatPer100g: 30,
+          source: 'audio_ai',
+          createdAt: oldTime,
+          updatedAt: oldTime,
+        );
+        await logRepo.saveEntries([original]);
+        await appDb.updateSyncMetadata(
+          filePath: 'logs/2026-12.json',
+          remoteSha: 'sha_initial',
+          dirty: false,
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(appDb),
+            syncControllerProvider.overrideWith(_NoOpSyncController.new),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final swappedDraft = DraftMealItem(
+          tempId: original.id,
+          foodId: 'custom_maionese_1',
+          name: 'Maionese Caseira Light',
+          grams: 5.2,
+          kcalPer100g: 150,
+          proteinPer100g: 2.0,
+          carbsPer100g: 10.0,
+          fatPer100g: 11.0,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.custom,
+        );
+
+        final updated = applyEditedDraftToMealLog(
+          original: original,
+          edited: swappedDraft,
+          mealType: MealType.dinner,
+        );
+        await container.read(dailyLogsProvider.notifier).updateEntry(updated);
+
+        final stored = (await logRepo.getLogsForDate('2026-12-29')).single;
+        expect(stored.id, original.id);
+        expect(stored.foodId, 'custom_maionese_1');
+        expect(stored.foodName, 'Maionese Caseira Light');
+        expect(stored.grams, closeTo(5.2, 0.001));
+        expect(stored.kcalPer100g, 150);
+        expect(stored.proteinPer100g, 2.0);
+        expect(stored.carbsPer100g, 10.0);
+        expect(stored.fatPer100g, 11.0);
+        expect(stored.source, 'custom');
+        expect(stored.mealType, MealType.dinner);
+        expect(stored.updatedAt.isUtc, isTrue);
+        expect(stored.updatedAt.isAfter(oldTime), isTrue);
+        expect(await appDb.getDirtyPaths(), contains('logs/2026-12.json'));
+      },
+    );
+
+    testWidgets(
+      'removing all items in ReviewItemsSheet offers Restaurar and + Adicionar da base, re-enabling Confirm and recalculating Total',
+      (tester) async {
+        final localRice = FoodItem(
+          id: 'taco_003',
+          name: 'Arroz, tipo 1, cozido',
+          category: 'Cereais',
+          source: FoodSource.taco,
+          kcalPer100g: 128,
+          proteinPer100g: 2.5,
+          carbsPer100g: 28.1,
+          fatPer100g: 0.2,
+          defaultServingG: 150,
+          updatedAt: DateTime.utc(2026, 12, 29),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: Scaffold(
+              body: ReviewItemsSheet(
+                initialItems: [
+                  sampleChicken(grams: 100).copyWith(
+                    tempId: 'rec-1',
+                    name: 'Frango Grelhado',
+                    kcalPer100g: 160,
+                    nutritionSource: NutritionDataSource.taco,
+                    canSaveAsCustomFood: false,
+                  ),
+                ],
+                initialMealType: MealType.lunch,
+                onSearchLocalFoods: (_) async => [localRice],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('160 kcal'), findsOneWidget);
+        expect(find.byKey(const Key('review_add_from_base_button')), findsOneWidget);
+
+        // 1. Remove the only item -> enters recoverable empty state; Confirm disabled
+        await tester.tap(find.byKey(const Key('review_delete_item_rec-1')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('review_empty_state')), findsOneWidget);
+        expect(find.byKey(const Key('review_restore_items_button')), findsOneWidget);
+        expect(
+          find.byKey(const Key('review_add_from_base_empty_button')),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<FilledButton>(find.byKey(const Key('review_confirm_button'))).onPressed,
+          isNull,
+        );
+
+        // 2. Tap Restaurar -> item returns, Total = 160 kcal, Confirm re-enabled!
+        await tester.tap(find.byKey(const Key('review_restore_items_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Frango Grelhado'), findsOneWidget);
+        expect(find.text('160 kcal'), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(const Key('review_confirm_button'))).onPressed,
+          isNotNull,
+        );
+
+        // 3. Remove again -> tap + Adicionar da base from empty state -> pick Rice (150g * 1.28 = 192 kcal)
+        await tester.tap(find.byKey(const Key('review_delete_item_rec-1')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('review_add_from_base_empty_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Adicionar da Base Local'), findsOneWidget);
+        await tester.tap(find.text('Arroz, tipo 1, cozido'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Arroz, tipo 1, cozido'), findsOneWidget);
+        expect(find.text('192 kcal'), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(const Key('review_confirm_button'))).onPressed,
+          isNotNull,
         );
       },
     );
