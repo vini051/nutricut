@@ -1,9 +1,18 @@
+import 'dart:typed_data';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
+double _safeScalePer100g(double per100g, double grams) {
+  if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
+    return 0.0;
+  }
+  final result = (per100g * grams) / 100.0;
+  return result.isFinite && result >= 0 ? result : 0.0;
+}
+
 /// Origin of the nutritional values attached to a draft item in review.
-/// Matches the 5-tier Agentic RAG source precedence:
-/// CUSTOM > TACO > OPEN_FOOD_FACTS > WEB_SEARCH > AI_ESTIMATE.
+/// Matches the Agentic RAG source spectrum:
+/// CUSTOM / TACO (unified local retrieval) -> OPEN_FOOD_FACTS -> WEB_SEARCH -> AI_ESTIMATE.
 enum NutritionDataSource {
   custom('CUSTOM', 'Base Pessoal'),
   taco('TACO', 'TACO'),
@@ -52,6 +61,62 @@ enum NutritionDataSource {
   }
 }
 
+/// Lightweight in-memory local candidate retained from `lookup_nutrition_data`
+/// so the user can swap between `CUSTOM` and `TACO` entries inside
+/// `ReviewItemsSheet` instantaneously with zero extra network or API cost.
+class NutritionAlternative {
+  final String id;
+  final String name;
+  final String? brand;
+  final String? barcode;
+  final NutritionDataSource source;
+  final double matchScore;
+  final double kcalPer100g;
+  final double proteinPer100g;
+  final double carbsPer100g;
+  final double fatPer100g;
+  final double fiberPer100g;
+  final double defaultServingG;
+  final String? defaultServingLabel;
+
+  const NutritionAlternative({
+    required this.id,
+    required this.name,
+    this.brand,
+    this.barcode,
+    required this.source,
+    this.matchScore = 0.0,
+    required this.kcalPer100g,
+    required this.proteinPer100g,
+    required this.carbsPer100g,
+    required this.fatPer100g,
+    this.fiberPer100g = 0,
+    this.defaultServingG = 100,
+    this.defaultServingLabel,
+  });
+
+  factory NutritionAlternative.fromFoodItem(
+    FoodItem food, {
+    double matchScore = 1.0,
+  }) {
+    return NutritionAlternative(
+      id: food.id,
+      name: food.displayName,
+      brand: food.brand,
+      barcode: food.barcode,
+      source: NutritionDataSource.fromFoodSource(food.source),
+      matchScore: matchScore,
+      kcalPer100g: food.kcalPer100g,
+      proteinPer100g: food.proteinPer100g,
+      carbsPer100g: food.carbsPer100g,
+      fatPer100g: food.fatPer100g,
+      fiberPer100g: food.fiberPer100g,
+      defaultServingG: food.defaultServingG,
+      defaultServingLabel: food.defaultServingLabel,
+    );
+  }
+}
+
 /// Mutable draft item shown in the Human-in-the-Loop review bottom sheet before
 /// saving to SQLite. Recalculates live macros whenever `grams` changes.
 class DraftMealItem {
@@ -70,6 +135,8 @@ class DraftMealItem {
   final String source; // input method: audio_ai, vision_ai, barcode, manual, favorite
   final NutritionDataSource nutritionSource;
   final bool canSaveAsCustomFood;
+  final bool saveAsCustomFood;
+  final List<NutritionAlternative> alternatives;
 
   const DraftMealItem({
     required this.tempId,
@@ -87,20 +154,25 @@ class DraftMealItem {
     this.source = 'manual',
     this.nutritionSource = NutritionDataSource.aiEstimate,
     this.canSaveAsCustomFood = false,
+    this.saveAsCustomFood = false,
+    this.alternatives = const [],
   });
 
-  double get kcal => (kcalPer100g * grams) / 100.0;
-  double get protein => (proteinPer100g * grams) / 100.0;
-  double get carbs => (carbsPer100g * grams) / 100.0;
-  double get fat => (fatPer100g * grams) / 100.0;
-  double get fiber => (fiberPer100g * grams) / 100.0;
+  double get kcal => _safeScalePer100g(kcalPer100g, grams);
+  double get protein => _safeScalePer100g(proteinPer100g, grams);
+  double get carbs => _safeScalePer100g(carbsPer100g, grams);
+  double get fat => _safeScalePer100g(fatPer100g, grams);
+  double get fiber => _safeScalePer100g(fiberPer100g, grams);
 
   DraftMealItem copyWith({
     String? tempId,
     String? foodId,
+    bool clearFoodId = false,
     String? name,
     String? brand,
+    bool clearBrand = false,
     String? barcode,
+    bool clearBarcode = false,
     double? grams,
     double? kcalPer100g,
     double? proteinPer100g,
@@ -111,13 +183,15 @@ class DraftMealItem {
     String? source,
     NutritionDataSource? nutritionSource,
     bool? canSaveAsCustomFood,
+    bool? saveAsCustomFood,
+    List<NutritionAlternative>? alternatives,
   }) {
     return DraftMealItem(
       tempId: tempId ?? this.tempId,
-      foodId: foodId ?? this.foodId,
+      foodId: clearFoodId ? null : (foodId ?? this.foodId),
       name: name ?? this.name,
-      brand: brand ?? this.brand,
-      barcode: barcode ?? this.barcode,
+      brand: clearBrand ? null : (brand ?? this.brand),
+      barcode: clearBarcode ? null : (barcode ?? this.barcode),
       grams: grams ?? this.grams,
       kcalPer100g: kcalPer100g ?? this.kcalPer100g,
       proteinPer100g: proteinPer100g ?? this.proteinPer100g,
@@ -128,6 +202,32 @@ class DraftMealItem {
       source: source ?? this.source,
       nutritionSource: nutritionSource ?? this.nutritionSource,
       canSaveAsCustomFood: canSaveAsCustomFood ?? this.canSaveAsCustomFood,
+      saveAsCustomFood: saveAsCustomFood ?? this.saveAsCustomFood,
+      alternatives: alternatives ?? this.alternatives,
+    );
+  }
+
+  /// Replaces food identity & macros from a local candidate while preserving
+  /// the current portion mass (`grams`) and retained search alternatives.
+  DraftMealItem swappedWithAlternative(NutritionAlternative alt) {
+    return DraftMealItem(
+      tempId: tempId,
+      foodId: alt.id,
+      name: alt.name,
+      brand: alt.brand,
+      barcode: alt.barcode,
+      grams: grams,
+      kcalPer100g: alt.kcalPer100g,
+      proteinPer100g: alt.proteinPer100g,
+      carbsPer100g: alt.carbsPer100g,
+      fatPer100g: alt.fatPer100g,
+      fiberPer100g: alt.fiberPer100g,
+      householdMeasureNote: householdMeasureNote,
+      source: source,
+      nutritionSource: alt.source,
+      canSaveAsCustomFood: false,
+      saveAsCustomFood: false,
+      alternatives: alternatives,
     );
   }
 
@@ -137,14 +237,17 @@ class DraftMealItem {
     double? grams,
     String source = 'manual',
     bool canSaveAsCustomFood = false,
+    bool saveAsCustomFood = false,
+    List<NutritionAlternative> alternatives = const [],
   }) {
+    final safeGrams = grams ?? food.defaultServingG;
     return DraftMealItem(
       tempId: tempId,
       foodId: food.id,
       name: food.displayName,
       brand: food.brand,
       barcode: food.barcode,
-      grams: grams ?? food.defaultServingG,
+      grams: (safeGrams.isFinite && safeGrams > 0) ? safeGrams : 100.0,
       kcalPer100g: food.kcalPer100g,
       proteinPer100g: food.proteinPer100g,
       carbsPer100g: food.carbsPer100g,
@@ -154,6 +257,8 @@ class DraftMealItem {
       source: source,
       nutritionSource: NutritionDataSource.fromFoodSource(food.source),
       canSaveAsCustomFood: canSaveAsCustomFood,
+      saveAsCustomFood: saveAsCustomFood,
+      alternatives: alternatives,
     );
   }
 }
@@ -198,4 +303,53 @@ class NutritionLabelOcrResult {
     this.servingG = 100,
     this.servingLabel,
   });
+}
+
+enum PendingAiInputKind { audio, dishPhoto, labelPhoto, text }
+
+/// Preserves captured audio bytes, photo bytes, or free text when Gemini fails
+/// after all transient retries (e.g., persistent HTTP 503 or offline network),
+/// allowing 1-tap retry without forcing the user to re-record or re-shoot.
+class PendingAiInput {
+  final PendingAiInputKind kind;
+  final Uint8List? bytes;
+  final String? mimeType;
+  final Duration? audioDuration;
+  final String? textDescription;
+  final String errorMessage;
+  final DateTime failedAt;
+
+  const PendingAiInput({
+    required this.kind,
+    this.bytes,
+    this.mimeType,
+    this.audioDuration,
+    this.textDescription,
+    required this.errorMessage,
+    required this.failedAt,
+  });
+
+  String get inputSummaryLabel {
+    switch (kind) {
+      case PendingAiInputKind.audio:
+        final secs = audioDuration?.inSeconds ?? 0;
+        final m = (secs ~/ 60).toString().padLeft(2, '0');
+        final s = (secs % 60).toString().padLeft(2, '0');
+        return secs > 0
+            ? 'Áudio gravado ($m:$s) preservado'
+            : 'Áudio gravado preservado';
+      case PendingAiInputKind.dishPhoto:
+        final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
+        return kb > 0
+            ? 'Foto do prato ($kb KB) preservada'
+            : 'Foto do prato preservada';
+      case PendingAiInputKind.labelPhoto:
+        final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
+        return kb > 0
+            ? 'Foto do rótulo ($kb KB) preservada'
+            : 'Foto do rótulo preservada';
+      case PendingAiInputKind.text:
+        return 'Descrição preservada para reenvio';
+    }
+  }
 }

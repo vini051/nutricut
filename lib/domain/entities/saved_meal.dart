@@ -23,11 +23,19 @@ class SavedMealItem {
     this.fiberPer100g = 0,
   });
 
-  double get kcal => (kcalPer100g * grams) / 100.0;
-  double get protein => (proteinPer100g * grams) / 100.0;
-  double get carbs => (carbsPer100g * grams) / 100.0;
-  double get fat => (fatPer100g * grams) / 100.0;
-  double get fiber => (fiberPer100g * grams) / 100.0;
+  double _scale(double per100g) {
+    if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
+      return 0.0;
+    }
+    final v = (per100g * grams) / 100.0;
+    return v.isFinite && v >= 0 ? v : 0.0;
+  }
+
+  double get kcal => _scale(kcalPer100g);
+  double get protein => _scale(proteinPer100g);
+  double get carbs => _scale(carbsPer100g);
+  double get fat => _scale(fatPer100g);
+  double get fiber => _scale(fiberPer100g);
 
   Map<String, dynamic> toJson() => {
         'food_id': foodId,
@@ -115,7 +123,7 @@ class SavedMeal {
           .map((e) => SavedMealItem.fromJson(e as Map<String, dynamic>))
           .toList(),
       updatedAt: DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
-          DateTime.now().toUtc(),
+          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
       deletedAt: map['deleted_at'] != null
           ? DateTime.tryParse(map['deleted_at'] as String)
           : null,
@@ -141,7 +149,7 @@ class SavedMeal {
           .map((e) => SavedMealItem.fromJson(e as Map<String, dynamic>))
           .toList(),
       updatedAt: DateTime.tryParse((json['updated_at'] as String?) ?? '') ??
-          DateTime.now().toUtc(),
+          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
       deletedAt: json['deleted_at'] != null
           ? DateTime.tryParse(json['deleted_at'] as String)
           : null,

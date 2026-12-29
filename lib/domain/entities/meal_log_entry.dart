@@ -42,11 +42,19 @@ class MealLogEntry {
 
   bool get isDeleted => deletedAt != null;
 
-  double get kcal => (kcalPer100g * grams) / 100.0;
-  double get protein => (proteinPer100g * grams) / 100.0;
-  double get carbs => (carbsPer100g * grams) / 100.0;
-  double get fat => (fatPer100g * grams) / 100.0;
-  double get fiber => (fiberPer100g * grams) / 100.0;
+  double _scale(double per100g) {
+    if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
+      return 0.0;
+    }
+    final v = (per100g * grams) / 100.0;
+    return v.isFinite && v >= 0 ? v : 0.0;
+  }
+
+  double get kcal => _scale(kcalPer100g);
+  double get protein => _scale(proteinPer100g);
+  double get carbs => _scale(carbsPer100g);
+  double get fat => _scale(fatPer100g);
+  double get fiber => _scale(fiberPer100g);
 
   String get yearMonth => date.length >= 7 ? date.substring(0, 7) : date;
 
@@ -124,9 +132,9 @@ class MealLogEntry {
         source: (map['source'] as String?) ?? 'manual',
         notes: map['notes'] as String?,
         createdAt: DateTime.tryParse((map['created_at'] as String?) ?? '') ??
-            DateTime.now().toUtc(),
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         updatedAt: DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
-            DateTime.now().toUtc(),
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         deletedAt: map['deleted_at'] != null
             ? DateTime.tryParse(map['deleted_at'] as String)
             : null,

@@ -66,11 +66,19 @@ class FoodItem {
         [name, brand ?? '', category, aliases ?? '', barcode ?? ''].join(' '),
       );
 
-  double kcalForGrams(double grams) => (kcalPer100g * grams) / 100.0;
-  double proteinForGrams(double grams) => (proteinPer100g * grams) / 100.0;
-  double carbsForGrams(double grams) => (carbsPer100g * grams) / 100.0;
-  double fatForGrams(double grams) => (fatPer100g * grams) / 100.0;
-  double fiberForGrams(double grams) => (fiberPer100g * grams) / 100.0;
+  double _scale(double per100g, double grams) {
+    if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
+      return 0.0;
+    }
+    final v = (per100g * grams) / 100.0;
+    return v.isFinite && v >= 0 ? v : 0.0;
+  }
+
+  double kcalForGrams(double grams) => _scale(kcalPer100g, grams);
+  double proteinForGrams(double grams) => _scale(proteinPer100g, grams);
+  double carbsForGrams(double grams) => _scale(carbsPer100g, grams);
+  double fatForGrams(double grams) => _scale(fatPer100g, grams);
+  double fiberForGrams(double grams) => _scale(fiberPer100g, grams);
 
   FoodItem copyWith({
     String? id,
