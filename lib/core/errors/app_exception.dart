@@ -18,6 +18,7 @@ enum AppErrorType {
   missingApiKey,
   network,
   rateLimit,
+  serviceUnavailable,
   aiParsing,
   notFound,
   githubAuth,

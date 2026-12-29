@@ -61,19 +61,86 @@ class AppDatabase {
       onUpgrade: _onUpgrade,
     );
 
+    await _ensureSchemaIndexes(db);
     await _ensureTacoSeeded(db);
     return db;
   }
 
+  /// Idempotently creates composite SQLite indexes on filtered/sorted columns
+  /// (safe on fresh installs, v1/v2->v3 upgrades, and existing v3 databases).
+  Future<void> _ensureSchemaIndexes(Database db) async {
+    final tableRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    final tables = {for (final r in tableRows) r['name'] as String};
+
+    if (tables.contains('foods')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_foods_search ON foods(normalized_search);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_foods_barcode ON foods(barcode);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_foods_source ON foods(source);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_foods_source_deleted ON foods(source, deleted_at);',
+      );
+    }
+
+    if (tables.contains('meal_logs')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_meal_logs_date ON meal_logs(date);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_meal_logs_ym ON meal_logs(year_month);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_meal_logs_date_deleted ON meal_logs(date, deleted_at, created_at);',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_meal_logs_food_recent ON meal_logs(food_id, deleted_at, created_at);',
+      );
+    }
+
+    if (tables.contains('saved_meals')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_saved_meals_deleted_updated ON saved_meals(deleted_at, updated_at);',
+      );
+    }
+  }
+
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-    if (oldVersion < 2) {
-      // Force TACO dataset re-sync so coffee/infusion bioavailable macros
-      // update cleanly on existing installations without altering user data.
+    if (oldVersion < 3) {
+      // Force full TACO v3 dataset refresh on existing installations without
+      // touching meal_logs, saved_meals, user_settings, or user custom foods.
       await db.delete(
         'app_meta',
         where: 'key = ?',
         whereArgs: ['taco_seed_version'],
       );
+
+      // Re-normalize existing custom/OpenFoodFacts search indexes so the new
+      // punctuation-stripping TextNormalizer applies to user-saved foods too.
+      final customRows = await db.query(
+        'foods',
+        where: 'source != ?',
+        whereArgs: [FoodSource.taco.key],
+      );
+      if (customRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final row in customRows) {
+          final item = FoodItem.fromDbMap(row);
+          batch.update(
+            'foods',
+            {'normalized_search': item.normalizedSearchIndex},
+            where: 'id = ?',
+            whereArgs: [item.id],
+          );
+        }
+        await batch.commit(noResult: true);
+      }
     }
   }
 
@@ -99,15 +166,6 @@ class AppDatabase {
         deleted_at TEXT
       );
     ''');
-    await db.execute(
-      'CREATE INDEX idx_foods_search ON foods(normalized_search);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_foods_barcode ON foods(barcode);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_foods_source ON foods(source);',
-    );
 
     await db.execute('''
       CREATE TABLE meal_logs (
@@ -130,10 +188,6 @@ class AppDatabase {
         deleted_at TEXT
       );
     ''');
-    await db.execute('CREATE INDEX idx_meal_logs_date ON meal_logs(date);');
-    await db.execute(
-      'CREATE INDEX idx_meal_logs_ym ON meal_logs(year_month);',
-    );
 
     await db.execute('''
       CREATE TABLE saved_meals (
@@ -181,6 +235,8 @@ class AppDatabase {
       );
     ''');
 
+    await _ensureSchemaIndexes(db);
+
     // Insert default cutting goals (2180 kcal, 30% P / 45% C / 25% G)
     await db.insert(
       'user_settings',
@@ -190,8 +246,14 @@ class AppDatabase {
   }
 
   /// Populates `assets/data/taco_base.json` in a single atomic transaction on
-  /// first execution (or when the embedded dataset version increments).
-  Future<void> _ensureTacoSeeded(Database db) async {
+  /// first execution (or when the embedded dataset version increments or TACO
+  /// row count is inconsistent). Publicly callable for idempotency verification.
+  Future<void> ensureTacoSeeded({bool force = false}) async {
+    final db = await database;
+    await _ensureTacoSeeded(db, force: force);
+  }
+
+  Future<void> _ensureTacoSeeded(Database db, {bool force = false}) async {
     final existing = await db.query(
       'app_meta',
       where: 'key = ?',
@@ -205,14 +267,28 @@ class AppDatabase {
 
     final decoded = jsonDecode(rawJson) as Map<String, dynamic>;
     final assetVersion = (decoded['version'] as num?)?.toInt() ?? 1;
+    final rawFoods = (decoded['foods'] as List<dynamic>? ?? []);
 
-    if (existing.isNotEmpty) {
+    if (!force && existing.isNotEmpty) {
       final currentVersion = int.tryParse(existing.first['value'] as String) ?? 0;
-      if (currentVersion >= assetVersion) return;
+      if (currentVersion >= assetVersion) {
+        final countRow = await db.rawQuery(
+          "SELECT COUNT(*) AS cnt FROM foods WHERE source = 'taco' AND deleted_at IS NULL",
+        );
+        final tacoCount = (countRow.first['cnt'] as num?)?.toInt() ?? 0;
+        if (tacoCount == rawFoods.length) return;
+      }
     }
 
-    final rawFoods = (decoded['foods'] as List<dynamic>? ?? []);
     await db.transaction((txn) async {
+      // Purge stale TACO rows only (never touches custom/OpenFoodFacts foods,
+      // meal_logs, saved_meals, or user_settings) to prevent ghost duplicates
+      // when official UNICAMP TACO IDs change across dataset versions.
+      await txn.delete(
+        'foods',
+        where: 'source = ?',
+        whereArgs: [FoodSource.taco.key],
+      );
       final batch = txn.batch();
       for (final raw in rawFoods) {
         final item = FoodItem.fromTacoAssetJson(raw as Map<String, dynamic>);

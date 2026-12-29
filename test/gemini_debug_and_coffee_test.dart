@@ -12,6 +12,7 @@ import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/remote/gemini_service.dart';
 import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/data/remote/web_nutrition_search_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
@@ -36,7 +37,7 @@ void main() {
   }
 
   test(
-    'taco_base.json v2 keeps bioavailable 0g carb coffee in SQLite and migrates v1 DB cleanly',
+    'taco_base.json v3 keeps bioavailable 0g carb coffee & tea in SQLite and migrates v1 DB cleanly',
     () async {
       final tempDir =
           await Directory.systemTemp.createTemp('nutricut_coffee_mig_');
@@ -87,21 +88,27 @@ void main() {
       addTearDown(appDb.close);
 
       final foodRepo = FoodRepositoryImpl(appDb);
-      final coffee = await foodRepo.findById('taco_164');
+      // Official UNICAMP TACO #471 ("Café, infusão 10%") carries bioavailable 0g carb macros
+      final coffee = await foodRepo.findById('taco_471');
       expect(coffee, isNotNull);
       expect(coffee!.kcalPer100g, 2.0);
       expect(coffee.proteinPer100g, 0.1);
       expect(coffee.carbsPer100g, 0.0);
       expect(coffee.fatPer100g, 0.0);
 
-      final tea = await foodRepo.findById('taco_166');
-      expect(tea, isNotNull);
-      expect(tea!.carbsPer100g, 0.0);
+      // Unsweetened teas (TACO #475/#476/#477 + complementary green/chamomile tea)
+      final mateTea = await foodRepo.findById('taco_476');
+      expect(mateTea, isNotNull);
+      expect(mateTea!.carbsPer100g, 0.0);
+
+      final genericTea = await foodRepo.findById('taco_ext_036');
+      expect(genericTea, isNotNull);
+      expect(genericTea!.carbsPer100g, 0.0);
     },
   );
 
   test(
-    'NutritionLookupService prioritizes CUSTOM > TACO > OPEN_FOOD_FACTS and degrades gracefully on timeout/offline',
+    'NutritionLookupService resolves "jabuticaba com casca" from TACO without wasting OFF/Web calls and obeys 5-tier cascade',
     () async {
       final appDb = await createInMemoryDb();
       addTearDown(appDb.close);
@@ -123,25 +130,77 @@ void main() {
         ),
       );
 
-      // 1. Mock Open Food Facts returning a Brazilian branded product
-      final offSuccessClient = MockClient((request) async {
+      final offQueriedTerms = <String>[];
+      final offClient = MockClient((request) async {
         expect(request.url.host, 'br.openfoodfacts.org');
         expect(request.url.path, '/cgi/search.pl');
+        final term = request.url.queryParameters['search_terms'] ?? '';
+        offQueriedTerms.add(term);
+        if (term.toLowerCase().contains('yopro')) {
+          return http.Response(
+            jsonEncode({
+              'products': [
+                {
+                  'code': '7891025112345',
+                  'product_name_pt': 'Bebida Láctea YoPRO Morango 15g',
+                  'brands': 'Danone',
+                  'serving_quantity': 250,
+                  'serving_size': '1 unidade (250ml)',
+                  'nutriments': {
+                    'energy-kcal_100g': 56.0,
+                    'proteins_100g': 6.0,
+                    'carbohydrates_100g': 5.2,
+                    'fat_100g': 0.0,
+                    'fiber_100g': 0.0,
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{"products":[]}', 200);
+      });
+
+      final webSearchRequests = <Map<String, dynamic>>[];
+      final webSearchClient = MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        webSearchRequests.add(body);
+        // Must NEVER include responseMimeType or functionDeclarations (avoids Gemini 3.5 de-grounding!)
+        final genCfg = body['generationConfig'] as Map<String, dynamic>? ?? {};
+        expect(genCfg.containsKey('responseMimeType'), isFalse);
+        expect(genCfg.containsKey('responseSchema'), isFalse);
+        expect(body['tools'], [
+          {'google_search': <String, dynamic>{}},
+        ]);
+
         return http.Response(
           jsonEncode({
-            'products': [
+            'candidates': [
               {
-                'code': '7891025112345',
-                'product_name_pt': 'Bebida Láctea YoPRO Morango 15g',
-                'brands': 'Danone',
-                'serving_quantity': 250,
-                'serving_size': '1 unidade (250ml)',
-                'nutriments': {
-                  'energy-kcal_100g': 56.0,
-                  'proteins_100g': 6.0,
-                  'carbohydrates_100g': 5.2,
-                  'fat_100g': 0.0,
-                  'fiber_100g': 0.0,
+                'content': {
+                  'role': 'model',
+                  'parts': [
+                    {
+                      'text': '''
+Com base na TBCA (USP):
+```json
+{"found": true, "name": "Kombucha", "source_reference": "TBCA/USP", "kcal_per_100g": 13.0, "protein_per_100g": 0.0, "carbs_per_100g": 3.2, "fat_per_100g": 0.0, "fiber_per_100g": 0.0, "default_serving_g": 300}
+```
+''',
+                    },
+                  ],
+                },
+                'groundingMetadata': {
+                  'webSearchQueries': ['kombucha tabela nutricional tbca'],
+                  'groundingChunks': [
+                    {
+                      'web': {
+                        'uri': 'https://www.tbca.net.br/base-dados/int_composicao_alimentos.php',
+                        'title': 'tbca.net.br',
+                      },
+                    },
+                  ],
                 },
               },
             ],
@@ -152,40 +211,65 @@ void main() {
 
       final lookup = NutritionLookupService(
         foodRepo: foodRepo,
-        openFoodFacts: OpenFoodFactsService(client: offSuccessClient),
+        openFoodFacts: OpenFoodFactsService(client: offClient),
+        webSearch: GeminiWebNutritionSearchService(
+          secureStorage: _TestSecureStorage(),
+          client: webSearchClient,
+        ),
       );
 
       final batch = await lookup.lookupBatch([
+        'jabuticaba com casca',
         'whey concentrado',
         'cafe preto puro',
         'yopro morango danone',
-      ]);
+        'tacaca artesanal',
+        'kombucha artesanal',
+      ], model: 'gemini-3.5-flash-lite');
 
       final results = batch['results'] as List<dynamic>;
-      expect(results.length, 3);
+      expect(results.length, 6);
 
-      // Query 1: CUSTOM appears before TACO
-      final wheyCandidates =
+      // Query 0: "jabuticaba com casca" -> "Jabuticaba, crua" with source: TACO (ZERO external calls!)
+      final jabuCandidates =
           (results[0] as Map<String, dynamic>)['candidates'] as List<dynamic>;
+      expect(jabuCandidates, isNotEmpty);
+      final topJabu = jabuCandidates.first as Map<String, dynamic>;
+      expect(topJabu['name'], 'Jabuticaba, crua');
+      expect(topJabu['source'], 'TACO');
+      expect(
+        offQueriedTerms.any((t) => t.toLowerCase().contains('jabuticaba')),
+        isFalse,
+      );
+
+      // Query 1: Unified local retrieval returns BOTH CUSTOM and TACO with match_score
+      final wheyCandidates =
+          (results[1] as Map<String, dynamic>)['candidates'] as List<dynamic>;
       expect(wheyCandidates, isNotEmpty);
-      expect((wheyCandidates.first as Map<String, dynamic>)['source'], 'CUSTOM');
+      expect(
+        wheyCandidates.any((c) => (c as Map<String, dynamic>)['source'] == 'CUSTOM'),
+        isTrue,
+      );
       expect(
         wheyCandidates.any((c) => (c as Map<String, dynamic>)['source'] == 'TACO'),
         isTrue,
       );
+      for (final c in wheyCandidates.cast<Map<String, dynamic>>()) {
+        expect(c['match_score'], isA<num>());
+      }
 
       // Query 2: Coffee resolved cleanly from TACO with 0g carbs
       final coffeeCandidates =
-          (results[1] as Map<String, dynamic>)['candidates'] as List<dynamic>;
+          (results[2] as Map<String, dynamic>)['candidates'] as List<dynamic>;
       expect(coffeeCandidates, isNotEmpty);
       final topCoffee = coffeeCandidates.first as Map<String, dynamic>;
       expect(topCoffee['source'], 'TACO');
       expect(topCoffee['carbs_per_100g'], 0.0);
       expect(topCoffee['kcal_per_100g'], 2.0);
 
-      // Query 3: Branded product resolved from Open Food Facts Brasil
+      // Query 3: Branded product resolved from Open Food Facts Brasil (no web search triggered!)
       final yoproCandidates =
-          (results[2] as Map<String, dynamic>)['candidates'] as List<dynamic>;
+          (results[3] as Map<String, dynamic>)['candidates'] as List<dynamic>;
       expect(
         yoproCandidates.any(
           (c) => (c as Map<String, dynamic>)['source'] == 'OPEN_FOOD_FACTS',
@@ -193,24 +277,63 @@ void main() {
         isTrue,
       );
 
-      // 2. Timeout / offline resilience: slow Open Food Facts never crashes or blocks
+      // Query 4: Regional dish present in official TACO (#550 "Tacacá").
+      // Descriptive noise ("artesanal") must not weaken the local match nor
+      // burn a paid grounding call.
+      final tacacaCandidates =
+          (results[4] as Map<String, dynamic>)['candidates'] as List<dynamic>;
+      expect(tacacaCandidates, isNotEmpty);
+      final topTacaca = tacacaCandidates.first as Map<String, dynamic>;
+      expect(topTacaca['name'], 'Tacacá');
+      expect(topTacaca['source'], 'TACO');
+      expect(
+        tacacaCandidates.any(
+          (c) => (c as Map<String, dynamic>)['source'] == 'WEB_SEARCH',
+        ),
+        isFalse,
+      );
+
+      // Query 5: Missed local + OFF -> triggered 4th-tier verified WEB_SEARCH!
+      final kombuchaCandidates =
+          (results[5] as Map<String, dynamic>)['candidates'] as List<dynamic>;
+      final webKombucha = kombuchaCandidates
+          .cast<Map<String, dynamic>>()
+          .where((c) => c['source'] == 'WEB_SEARCH')
+          .toList();
+      expect(webKombucha.length, 1);
+      expect(webKombucha.first['brand'], 'tbca.net.br');
+      expect(webKombucha.first['kcal_per_100g'], 13.0);
+      // Only the 1 missed query hit Google Search Grounding (zero quota wasted on TACO/OFF!)
+      expect(
+        webSearchRequests.length,
+        1,
+        reason: 'Unexpected webSearch requests: $webSearchRequests',
+      );
+
+      // Timeout / offline resilience: slow OFF + failing Web Search degrade gracefully
       final slowClient = MockClient((_) async {
         await Future<void>.delayed(const Duration(milliseconds: 250));
         return http.Response('{}', 200);
       });
+      final quotaErrWebClient = MockClient((_) async => http.Response('{"error":{"message":"quota"}}', 429));
       final offlineLookup = NutritionLookupService(
         foodRepo: foodRepo,
         openFoodFacts: OpenFoodFactsService(client: slowClient),
+        webSearch: GeminiWebNutritionSearchService(
+          secureStorage: _TestSecureStorage(),
+          client: quotaErrWebClient,
+        ),
         openFoodFactsTimeout: const Duration(milliseconds: 40),
+        webSearchTimeout: const Duration(milliseconds: 80),
       );
 
       final resilient = await offlineLookup.lookupBatch([
-        'yopro morango danone',
+        'kombucha artesanal',
         'arroz branco cozido',
       ]);
       final resList = resilient['results'] as List<dynamic>;
       expect(resList.length, 2);
-      // Local TACO still succeeds cleanly while timed-out OFF gracefully yields empty list
+      expect((resList[0] as Map<String, dynamic>)['candidates'], isEmpty);
       final riceCandidates =
           (resList[1] as Map<String, dynamic>)['candidates'] as List<dynamic>;
       expect(riceCandidates, isNotEmpty);
@@ -219,7 +342,43 @@ void main() {
   );
 
   test(
-    'GeminiService Agentic RAG preserves exact thoughtSignature verbatim, cleans System Prompt, and extracts verbatim_transcript + source',
+    'GeminiWebNutritionSearchService rejects silently de-grounded replies (empty groundingMetadata)',
+    () async {
+      final ungroundedClient = MockClient((_) async {
+        return http.Response(
+          jsonEncode({
+            'candidates': [
+              {
+                'content': {
+                  'role': 'model',
+                  'parts': [
+                    {
+                      'text':
+                          '```json\n{"found": true, "name": "Prato Inventado", "kcal_per_100g": 120, "protein_per_100g": 10, "carbs_per_100g": 12, "fat_per_100g": 3, "fiber_per_100g": 1}\n```',
+                    },
+                  ],
+                },
+                // Empty groundingMetadata simulates Gemini 3.5 silent de-grounding
+                'groundingMetadata': <String, dynamic>{},
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      final webService = GeminiWebNutritionSearchService(
+        secureStorage: _TestSecureStorage(),
+        client: ungroundedClient,
+      );
+
+      final hits = await webService.searchNutrition('prato inventado');
+      expect(hits, isEmpty);
+    },
+  );
+
+  test(
+    'GeminiService Agentic RAG preserves exact thoughtSignature verbatim, cleans System Prompt, enforces WEB_SEARCH anti-hallucination guard, and extracts verbatim_transcript + source',
     () async {
       final appDb = await createInMemoryDb();
       addTearDown(appDb.close);
@@ -282,6 +441,7 @@ void main() {
         }
 
         // Turn 2: Gemini returns final structured JSON with verbatim_transcript & per-item source
+        // Includes a hallucinated WEB_SEARCH claim on a 3rd item to verify anti-hallucination downgrade!
         return http.Response(
           jsonEncode({
             'candidates': [
@@ -296,7 +456,7 @@ void main() {
                         'suggested_meal_type': 'lunch',
                         'items': [
                           {
-                            'name': 'Café preto puro / coado / infusão sem açúcar',
+                            'name': 'Café, infusão 10%',
                             'estimated_grams': 180,
                             'household_measure': '1 xícara grande (180ml)',
                             'source': 'TACO',
@@ -307,7 +467,7 @@ void main() {
                             'fiber_per_100g': 0.0,
                           },
                           {
-                            'name': 'Peito de frango grelhado',
+                            'name': 'Frango, peito, sem pele, grelhado',
                             'estimated_grams': 150,
                             'household_measure': '1 filé médio (150g)',
                             'source': 'TACO',
@@ -316,6 +476,16 @@ void main() {
                             'carbs_per_100g': 0.0,
                             'fat_per_100g': 2.5,
                             'fiber_per_100g': 0.0,
+                          },
+                          {
+                            'name': 'Molho especial caseiro',
+                            'estimated_grams': 20,
+                            'source': 'WEB_SEARCH',
+                            'kcal_per_100g': 140.0,
+                            'protein_per_100g': 2.0,
+                            'carbs_per_100g': 8.0,
+                            'fat_per_100g': 11.0,
+                            'fiber_per_100g': 0.5,
                           },
                         ],
                       }),
@@ -344,7 +514,7 @@ void main() {
 
       expect(callCount, 2);
 
-      // 1. Verify System Prompt has ZERO hardcoded food rules and declares tool + schema order
+      // 1. Verify System Prompt has ZERO hardcoded food rules, declares 5-tier precedence & schema order
       final turn1 = capturedBodies[0];
       final sysText =
           ((((turn1['system_instruction'] as Map)['parts'] as List).first
@@ -352,6 +522,7 @@ void main() {
               as String);
       expect(sysText, contains('lookup_nutrition_data'));
       expect(sysText, contains('CUSTOM'));
+      expect(sysText, contains('WEB_SEARCH'));
       expect(sysText, contains('1/4'));
       expect(sysText.toLowerCase(), isNot(contains('polissacarídeos')));
       expect(sysText.toLowerCase(), isNot(contains('café preto')));
@@ -383,14 +554,16 @@ void main() {
       final fnResults = (fnResp['response'] as Map)['results'] as List;
       expect(fnResults.length, 2);
 
-      // 3. Verify parsed output domain model
+      // 3. Verify parsed output domain model + anti-hallucination guard on item 3
       expect(
         result.verbatimTranscript,
         'Tomei 180ml de café preto puro e comi 150g de peito de frango grelhado',
       );
-      expect(result.items.length, 2);
+      expect(result.items.length, 3);
       expect(result.items[0].nutritionSource, NutritionDataSource.taco);
       expect(result.items[0].carbs, 0.0);
+      // Item 3 claimed WEB_SEARCH without any grounded WEB_SEARCH tool response -> downgraded to AI_ESTIMATE!
+      expect(result.items[2].nutritionSource, NutritionDataSource.aiEstimate);
 
       // 4. Verify Debug Log Inspector captured verbatimTranscript, tool trace,
       // and redacted thoughtSignature ONLY in UI display copy (never API key!)

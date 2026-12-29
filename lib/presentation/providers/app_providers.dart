@@ -12,6 +12,7 @@ import 'package:nutricut/data/remote/gemini_service.dart';
 import 'package:nutricut/data/remote/github_sync_service.dart';
 import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
+import 'package:nutricut/data/remote/web_nutrition_search_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
 import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
@@ -61,10 +62,17 @@ final openFoodFactsServiceProvider = Provider<OpenFoodFactsService>(
   (ref) => OpenFoodFactsService(),
 );
 
+final webNutritionSearchServiceProvider = Provider<WebNutritionSearchService>(
+  (ref) => GeminiWebNutritionSearchService(
+    secureStorage: ref.watch(secureStorageProvider),
+  ),
+);
+
 final nutritionLookupServiceProvider = Provider<NutritionLookupService>(
   (ref) => NutritionLookupService(
     foodRepo: ref.watch(foodRepositoryProvider),
     openFoodFacts: ref.watch(openFoodFactsServiceProvider),
+    webSearch: ref.watch(webNutritionSearchServiceProvider),
   ),
 );
 
@@ -231,17 +239,20 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
     final foodRepo = ref.read(foodRepositoryProvider);
 
     for (final draft in items) {
+      if (!draft.grams.isFinite || draft.grams <= 0) continue;
       String? foodId = draft.foodId;
-      if (saveNewCustomFoods && draft.canSaveAsCustomFood && foodId == null) {
+
+      // Strict opt-in rule: NEVER save voice/photo/OFF/WEB_SEARCH/AI_ESTIMATE
+      // items automatically into custom_foods. Persist ONLY when the user
+      // explicitly opted in via per-item `draft.saveAsCustomFood == true`.
+      if (draft.saveAsCustomFood && draft.canSaveAsCustomFood) {
         final newFood = FoodItem(
           id: 'custom_${_uuid.v4()}',
           name: draft.name,
           brand: draft.brand,
           category: 'Meus Alimentos',
           barcode: draft.barcode,
-          source: draft.source == 'barcode'
-              ? FoodSource.openFoodFacts
-              : FoodSource.custom,
+          source: FoodSource.custom,
           kcalPer100g: draft.kcalPer100g,
           proteinPer100g: draft.proteinPer100g,
           carbsPer100g: draft.carbsPer100g,
@@ -276,6 +287,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       );
     }
 
+    if (entries.isEmpty) return;
     await ref.read(mealLogRepositoryProvider).saveEntries(entries);
     await reload();
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
@@ -402,12 +414,16 @@ final savedMealsProvider =
 class SyncController extends Notifier<SyncStatusState> {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   bool _inFlight = false;
+  bool _disposed = false;
 
   @override
   SyncStatusState build() {
+    _disposed = false;
     _init();
     ref.onDispose(() {
+      _disposed = true;
       _connectivitySub?.cancel();
+      _connectivitySub = null;
     });
     return const SyncStatusState(status: SyncStatusType.unconfigured);
   }
@@ -415,9 +431,12 @@ class SyncController extends Notifier<SyncStatusState> {
   Future<void> _init() async {
     final service = ref.read(githubSyncServiceProvider);
     final configured = await service.isConfigured();
+    if (_disposed) return;
     final db = ref.read(appDatabaseProvider);
     final dirty = await db.getDirtyPaths();
+    if (_disposed) return;
     final lastSync = await db.getLatestSyncTimestamp();
+    if (_disposed) return;
 
     if (!configured) {
       state = SyncStatusState(
@@ -431,12 +450,19 @@ class SyncController extends Notifier<SyncStatusState> {
     // Listen for connectivity recovery to flush queued offline mutations
     try {
       _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+        if (_disposed) return;
         final online = results.any((r) => r != ConnectivityResult.none);
         if (online && state.pendingCount > 0 && !_inFlight) {
           unawaited(syncNow(silent: true));
         }
       });
     } catch (_) {}
+
+    if (_disposed) {
+      await _connectivitySub?.cancel();
+      _connectivitySub = null;
+      return;
+    }
 
     state = SyncStatusState(
       status: dirty.isNotEmpty
@@ -453,9 +479,12 @@ class SyncController extends Notifier<SyncStatusState> {
   /// Called after any local mutation: pushes in background if online, or keeps
   /// queued in SQLite `sync_metadata` for automatic retry when signal returns.
   Future<void> triggerBackgroundPush() async {
+    if (_disposed) return;
     final service = ref.read(githubSyncServiceProvider);
     final configured = await service.isConfigured();
+    if (_disposed) return;
     final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+    if (_disposed) return;
 
     if (!configured) {
       state = state.copyWith(
@@ -466,6 +495,7 @@ class SyncController extends Notifier<SyncStatusState> {
     }
 
     final online = await service.hasNetworkConnectivity();
+    if (_disposed) return;
     if (!online) {
       state = state.copyWith(
         status: SyncStatusType.pendingOffline,
@@ -480,9 +510,10 @@ class SyncController extends Notifier<SyncStatusState> {
 
   /// Manual or automatic bidirectional GitHub sync.
   Future<SyncReport?> syncNow({bool silent = false}) async {
-    if (_inFlight) return null;
+    if (_inFlight || _disposed) return null;
     final service = ref.read(githubSyncServiceProvider);
     final configured = await service.isConfigured();
+    if (_disposed) return null;
     if (!configured) {
       state = const SyncStatusState(
         status: SyncStatusType.unconfigured,
@@ -492,7 +523,9 @@ class SyncController extends Notifier<SyncStatusState> {
     }
 
     final online = await service.hasNetworkConnectivity();
+    if (_disposed) return null;
     final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+    if (_disposed) return null;
     if (!online) {
       state = state.copyWith(
         status: SyncStatusType.pendingOffline,
@@ -511,7 +544,9 @@ class SyncController extends Notifier<SyncStatusState> {
     try {
       final activeYm = AppDateUtils.toYearMonth(ref.read(selectedDateProvider));
       final report = await service.syncAll(activeYearMonth: activeYm);
+      if (_disposed) return report;
       final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+      if (_disposed) return report;
 
       // Reload UI providers if remote updates were merged locally
       if (report.pulledFiles > 0) {
@@ -519,6 +554,7 @@ class SyncController extends Notifier<SyncStatusState> {
         await ref.read(dailyLogsProvider.notifier).reload();
         await ref.read(savedMealsProvider.notifier).reload();
       }
+      if (_disposed) return report;
 
       state = SyncStatusState(
         status: remainingDirty.isEmpty
@@ -530,23 +566,34 @@ class SyncController extends Notifier<SyncStatusState> {
       );
       return report;
     } on AppException catch (e) {
-      final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
-      final isOfflineErr = e.type == AppErrorType.network;
-      state = state.copyWith(
-        status:
-            isOfflineErr ? SyncStatusType.pendingOffline : SyncStatusType.error,
-        pendingCount: remainingDirty.length,
-        message: e.message,
-      );
+      if (!_disposed) {
+        final remainingDirty =
+            await ref.read(appDatabaseProvider).getDirtyPaths();
+        if (!_disposed) {
+          final isOfflineErr = e.type == AppErrorType.network;
+          state = state.copyWith(
+            status: isOfflineErr
+                ? SyncStatusType.pendingOffline
+                : SyncStatusType.error,
+            pendingCount: remainingDirty.length,
+            message: e.message,
+          );
+        }
+      }
       if (!silent) rethrow;
       return null;
     } catch (e) {
-      final remainingDirty = await ref.read(appDatabaseProvider).getDirtyPaths();
-      state = state.copyWith(
-        status: SyncStatusType.error,
-        pendingCount: remainingDirty.length,
-        message: 'Falha ao sincronizar: $e',
-      );
+      if (!_disposed) {
+        final remainingDirty =
+            await ref.read(appDatabaseProvider).getDirtyPaths();
+        if (!_disposed) {
+          state = state.copyWith(
+            status: SyncStatusType.error,
+            pendingCount: remainingDirty.length,
+            message: 'Falha ao sincronizar: $e',
+          );
+        }
+      }
       if (!silent) rethrow;
       return null;
     } finally {
@@ -562,7 +609,9 @@ class SyncController extends Notifier<SyncStatusState> {
     String? patOverride,
   }) async {
     _inFlight = true;
-    state = state.copyWith(status: SyncStatusType.syncing, clearMessage: true);
+    if (!_disposed) {
+      state = state.copyWith(status: SyncStatusType.syncing, clearMessage: true);
+    }
     try {
       final report = await ref.read(githubSyncServiceProvider).testAndSyncNow(
             ownerOverride: owner,
@@ -570,23 +619,31 @@ class SyncController extends Notifier<SyncStatusState> {
             branchOverride: branch,
             patOverride: patOverride,
           );
-      await ref.read(settingsProvider.notifier).reload();
-      await ref.read(dailyLogsProvider.notifier).reload();
-      await ref.read(savedMealsProvider.notifier).reload();
-      state = SyncStatusState(
-        status: SyncStatusType.synced,
-        lastSyncedAt: DateTime.now(),
-        pendingCount: 0,
-        message: report.summary,
-      );
+      if (!_disposed) {
+        await ref.read(settingsProvider.notifier).reload();
+        await ref.read(dailyLogsProvider.notifier).reload();
+        await ref.read(savedMealsProvider.notifier).reload();
+      }
+      if (!_disposed) {
+        state = SyncStatusState(
+          status: SyncStatusType.synced,
+          lastSyncedAt: DateTime.now(),
+          pendingCount: 0,
+          message: report.summary,
+        );
+      }
       return report;
     } catch (e) {
-      final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
-      state = state.copyWith(
-        status: SyncStatusType.error,
-        pendingCount: dirty.length,
-        message: e.toString(),
-      );
+      if (!_disposed) {
+        final dirty = await ref.read(appDatabaseProvider).getDirtyPaths();
+        if (!_disposed) {
+          state = state.copyWith(
+            status: SyncStatusType.error,
+            pendingCount: dirty.length,
+            message: e.toString(),
+          );
+        }
+      }
       rethrow;
     } finally {
       _inFlight = false;
@@ -596,3 +653,25 @@ class SyncController extends Notifier<SyncStatusState> {
 
 final syncControllerProvider =
     NotifierProvider<SyncController, SyncStatusState>(SyncController.new);
+
+// -----------------------------------------------------------------------------
+// Recoverable Pending AI Input Provider (Preserves audio/photo/text on 503/offline)
+// -----------------------------------------------------------------------------
+
+class PendingAiInputNotifier extends Notifier<PendingAiInput?> {
+  @override
+  PendingAiInput? build() => null;
+
+  void preserve(PendingAiInput input) {
+    state = input;
+  }
+
+  void clear() {
+    state = null;
+  }
+}
+
+final pendingAiInputProvider =
+    NotifierProvider<PendingAiInputNotifier, PendingAiInput?>(
+      PendingAiInputNotifier.new,
+    );

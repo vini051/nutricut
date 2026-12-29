@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +13,7 @@ import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/core/utils/permission_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
+import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/user_settings.dart';
@@ -45,9 +47,18 @@ class HomeScreen extends ConsumerStatefulWidget {
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   final ImagePicker _imagePicker = ImagePicker();
+  bool _isActionInFlight = false;
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+
+  void _setInFlight(bool value) {
+    if (mounted) {
+      setState(() => _isActionInFlight = value);
+    } else {
+      _isActionInFlight = value;
+    }
+  }
 
   Future<void> _pickDate() async {
     final current = ref.read(selectedDateProvider);
@@ -58,30 +69,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       lastDate: DateTime.now().add(const Duration(days: 365)),
       locale: const Locale('pt', 'BR'),
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       await AppHaptics.selection();
+      if (!mounted) return;
       ref.read(selectedDateProvider.notifier).setDate(picked);
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Multimodal Flow 1: Voice Recording -> Gemini 2.5 Flash -> Review Sheet
+  // Multimodal Flow 1: Voice Recording -> Gemini -> Review Sheet (with 503 buffer)
   // ---------------------------------------------------------------------------
   Future<void> _startVoiceFlow() async {
-    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
-    if (!hasKey) {
+    if (_isActionInFlight) return;
+    _setInFlight(true);
+    try {
+      final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+      if (!hasKey) {
+        if (!mounted) return;
+        _showMissingGeminiKeySnackBar();
+        return;
+      }
+
       if (!mounted) return;
-      _showMissingGeminiKeySnackBar();
-      return;
+      final granted = await PermissionService.ensureMicrophonePermission(
+        context,
+      );
+      if (!granted || !mounted) return;
+
+      final audio = await AudioRecordingSheet.show(context);
+      if (audio == null || !mounted) return;
+
+      await _submitAudioToGemini(
+        bytes: audio.bytes,
+        mimeType: audio.mimeType,
+        duration: audio.duration,
+      );
+    } finally {
+      _setInFlight(false);
     }
+  }
 
-    if (!mounted) return;
-    final granted = await PermissionService.ensureMicrophonePermission(context);
-    if (!granted || !mounted) return;
-
-    final audio = await AudioRecordingSheet.show(context);
-    if (audio == null || !mounted) return;
-
+  Future<void> _submitAudioToGemini({
+    required Uint8List bytes,
+    required String mimeType,
+    required Duration duration,
+  }) async {
     final settings = await ref.read(settingsProvider.future);
     if (!mounted) return;
 
@@ -89,16 +121,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       AiProcessingDialog.show(
         context,
         title: 'Analisando sua refeição...',
-        subtitle: 'Transcrevendo áudio e calculando macros via ${settings.geminiModel}',
+        subtitle:
+            'Transcrevendo áudio e calculando macros via ${settings.geminiModel}',
       ),
     );
 
     try {
       final parsed = await ref.read(geminiServiceProvider).parseAudioMeal(
-            audioBytes: audio.bytes,
-            mimeType: audio.mimeType,
+            audioBytes: bytes,
+            mimeType: mimeType,
             model: settings.geminiModel,
           );
+      ref.read(pendingAiInputProvider.notifier).clear();
       if (!mounted) return;
       Navigator.of(context, rootNavigator: true).pop();
 
@@ -125,9 +159,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       }
     } catch (e) {
+      final isDomainValidation =
+          e is AppException && e.type == AppErrorType.validation;
+      if (isDomainValidation) {
+        ref.read(pendingAiInputProvider.notifier).clear();
+      } else {
+        // Preserve audio buffer so user can retry in 1 tap without re-recording!
+        ref.read(pendingAiInputProvider.notifier).preserve(
+              PendingAiInput(
+                kind: PendingAiInputKind.audio,
+                bytes: bytes,
+                mimeType: mimeType,
+                audioDuration: duration,
+                errorMessage: e is AppException ? e.message : e.toString(),
+                failedAt: DateTime.now(),
+              ),
+            );
+      }
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        _showErrorSnackBar(e);
+        if (isDomainValidation) {
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          _showErrorSnackBar(e);
+        }
       }
     }
   }
@@ -136,12 +194,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // Multimodal Flow 2: Computer Vision (Dish Photo OR Nutrition Label OCR)
   // ---------------------------------------------------------------------------
   Future<void> _startCameraFlow() async {
-    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
-    if (!hasKey) {
-      if (!mounted) return;
-      _showMissingGeminiKeySnackBar();
-      return;
-    }
+    if (_isActionInFlight) return;
+    _setInFlight(true);
+    try {
+      final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+      if (!hasKey) {
+        if (!mounted) return;
+        _showMissingGeminiKeySnackBar();
+        return;
+      }
 
     if (!mounted) return;
     final choice = await showModalBottomSheet<_VisionChoice>(
@@ -275,34 +336,48 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       },
     );
 
-    if (choice == null || !mounted) return;
+      if (choice == null || !mounted) return;
 
-    final usesCamera = choice == _VisionChoice.dishCamera ||
-        choice == _VisionChoice.labelCamera;
-    if (usesCamera) {
-      final granted = await PermissionService.ensureCameraPermission(context);
-      if (!granted || !mounted) return;
+      final usesCamera = choice == _VisionChoice.dishCamera ||
+          choice == _VisionChoice.labelCamera;
+      if (usesCamera) {
+        final granted = await PermissionService.ensureCameraPermission(context);
+        if (!granted || !mounted) return;
+      }
+
+      final XFile? file;
+      try {
+        file = await _imagePicker.pickImage(
+          source: usesCamera ? ImageSource.camera : ImageSource.gallery,
+          imageQuality: 82,
+          maxWidth: 1600,
+        );
+      } catch (e) {
+        if (mounted) _showErrorSnackBar(e);
+        return;
+      }
+      if (file == null || !mounted) return;
+
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+
+      final isLabelMode = choice == _VisionChoice.labelCamera ||
+          choice == _VisionChoice.labelGallery;
+
+      await _submitPhotoToGemini(bytes: bytes, isLabelMode: isLabelMode);
+    } finally {
+      _setInFlight(false);
     }
+  }
 
-    final XFile? file;
-    try {
-      file = await _imagePicker.pickImage(
-        source: usesCamera ? ImageSource.camera : ImageSource.gallery,
-        imageQuality: 82,
-        maxWidth: 1600,
-      );
-    } catch (e) {
-      if (mounted) _showErrorSnackBar(e);
-      return;
-    }
-    if (file == null || !mounted) return;
-
-    final bytes = await file.readAsBytes();
+  Future<void> _submitPhotoToGemini({
+    required Uint8List bytes,
+    required bool isLabelMode,
+    String mimeType = 'image/jpeg',
+    String? initialBarcode,
+  }) async {
     final settings = await ref.read(settingsProvider.future);
     if (!mounted) return;
-
-    final isLabelMode = choice == _VisionChoice.labelCamera ||
-        choice == _VisionChoice.labelGallery;
 
     unawaited(
       AiProcessingDialog.show(
@@ -322,14 +397,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             .read(geminiServiceProvider)
             .parseNutritionLabelPhoto(
               imageBytes: bytes,
+              mimeType: mimeType,
               model: settings.geminiModel,
             );
+        ref.read(pendingAiInputProvider.notifier).clear();
         if (!mounted) return;
         Navigator.of(context, rootNavigator: true).pop();
 
         final savedResult = await NutritionLabelEditorSheet.show(
           context,
           prefilled: ocr,
+          initialBarcode: initialBarcode,
         );
         if (savedResult != null && mounted) {
           await ref.read(foodRepositoryProvider).saveFood(savedResult.food);
@@ -364,8 +442,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       } else {
         final parsed = await ref.read(geminiServiceProvider).parseDishPhoto(
               imageBytes: bytes,
+              mimeType: mimeType,
               model: settings.geminiModel,
             );
+        ref.read(pendingAiInputProvider.notifier).clear();
         if (!mounted) return;
         Navigator.of(context, rootNavigator: true).pop();
 
@@ -393,10 +473,115 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       }
     } catch (e) {
+      final isDomainValidation =
+          e is AppException && e.type == AppErrorType.validation;
+      if (isDomainValidation) {
+        ref.read(pendingAiInputProvider.notifier).clear();
+      } else {
+        // Preserve captured photo bytes so user can retry in 1 tap on 503/offline
+        ref.read(pendingAiInputProvider.notifier).preserve(
+              PendingAiInput(
+                kind: isLabelMode
+                    ? PendingAiInputKind.labelPhoto
+                    : PendingAiInputKind.dishPhoto,
+                bytes: bytes,
+                mimeType: mimeType,
+                errorMessage: e is AppException ? e.message : e.toString(),
+                failedAt: DateTime.now(),
+              ),
+            );
+      }
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        _showErrorSnackBar(e);
+        if (isDomainValidation) {
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          _showErrorSnackBar(e);
+        }
       }
+    }
+  }
+
+  /// Launches the nutrition label photo OCR flow directly (used when the user
+  /// taps "Ler rótulo com IA" from BarcodeScannerScreen's not-found panel).
+  Future<void> _startDirectLabelPhotoFlow({String? initialBarcode}) async {
+    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
+    if (!hasKey) {
+      if (mounted) _showMissingGeminiKeySnackBar();
+      return;
+    }
+    if (!mounted) return;
+
+    final usesCamera = !_isDesktop;
+    if (usesCamera) {
+      final granted = await PermissionService.ensureCameraPermission(context);
+      if (!granted || !mounted) return;
+    }
+
+    final XFile? file;
+    try {
+      file = await _imagePicker.pickImage(
+        source: usesCamera ? ImageSource.camera : ImageSource.gallery,
+        imageQuality: 82,
+        maxWidth: 1600,
+      );
+    } catch (e) {
+      if (mounted) _showErrorSnackBar(e);
+      return;
+    }
+    if (file == null || !mounted) return;
+
+    final bytes = await file.readAsBytes();
+    if (!mounted) return;
+
+    await _submitPhotoToGemini(
+      bytes: bytes,
+      isLabelMode: true,
+      initialBarcode: initialBarcode,
+    );
+  }
+
+  /// 1-tap retry for preserved audio or photo payload after transient/503 failure.
+  Future<void> _retryPendingAiInput() async {
+    if (_isActionInFlight) return;
+    final pending = ref.read(pendingAiInputProvider);
+    if (pending == null) return;
+
+    _setInFlight(true);
+    try {
+      switch (pending.kind) {
+        case PendingAiInputKind.audio:
+          if (pending.bytes != null) {
+            await _submitAudioToGemini(
+              bytes: pending.bytes!,
+              mimeType: pending.mimeType ?? 'audio/mp4',
+              duration: pending.audioDuration ?? Duration.zero,
+            );
+          }
+        case PendingAiInputKind.dishPhoto:
+          if (pending.bytes != null) {
+            await _submitPhotoToGemini(
+              bytes: pending.bytes!,
+              mimeType: pending.mimeType ?? 'image/jpeg',
+              isLabelMode: false,
+            );
+          }
+        case PendingAiInputKind.labelPhoto:
+          if (pending.bytes != null) {
+            await _submitPhotoToGemini(
+              bytes: pending.bytes!,
+              mimeType: pending.mimeType ?? 'image/jpeg',
+              isLabelMode: true,
+            );
+          }
+        case PendingAiInputKind.text:
+          break;
+      }
+    } finally {
+      _setInFlight(false);
     }
   }
 
@@ -404,43 +589,68 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // Multimodal Flow 3: Barcode Scanner -> Open Food Facts -> Review Sheet
   // ---------------------------------------------------------------------------
   Future<void> _startBarcodeFlow() async {
-    if (!_isDesktop) {
-      final granted = await PermissionService.ensureCameraPermission(context);
-      if (!granted || !mounted) return;
-    }
-    final food = await BarcodeScannerScreen.open(context);
-    if (food == null || !mounted) return;
-
-    final draft = DraftMealItem.fromFoodItem(
-      food,
-      tempId: const Uuid().v4(),
-      source: 'barcode',
-      canSaveAsCustomFood: true,
-    );
-
-    final confirmed = await ReviewItemsSheet.show(
-      context,
-      items: [draft],
-      mealType: AppDateUtils.suggestMealTypeForTime(),
-      headerBadgeText: 'Open Food Facts',
-      transcriptOrSummary:
-          'Produto identificado (${food.barcode ?? ''}). Informe a gramatura consumida.',
-    );
-
-    if (confirmed != null && mounted) {
-      if (confirmed.saveCustomFoods) {
-        await ref.read(foodRepositoryProvider).saveFood(food);
+    if (_isActionInFlight) return;
+    _setInFlight(true);
+    try {
+      if (!_isDesktop) {
+        final granted = await PermissionService.ensureCameraPermission(context);
+        if (!granted || !mounted) return;
       }
-      await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
-            items: confirmed.items,
-            mealType: confirmed.mealType,
-          );
-      if (mounted) {
+      final outcome = await BarcodeScannerScreen.open(context);
+      if (outcome == null || !mounted) return;
+
+      if (outcome.action == BarcodeScanAction.scanLabelWithAi) {
+        await _startDirectLabelPhotoFlow(initialBarcode: outcome.barcode);
+        return;
+      }
+
+      final food = outcome.food;
+      if (food == null) return;
+
+      if (outcome.action == BarcodeScanAction.manualFoodCreated &&
+          !outcome.logImmediately) {
         AppSnackBar.show(
           context,
-          '${food.name} registrado em ${confirmed.mealType.label}!',
+          '${food.name} cadastrado na sua base local!',
         );
+        return;
       }
+
+      final isFromExternalOff = food.source == FoodSource.openFoodFacts;
+      final draft = DraftMealItem.fromFoodItem(
+        food,
+        tempId: const Uuid().v4(),
+        source: 'barcode',
+        canSaveAsCustomFood: isFromExternalOff,
+        saveAsCustomFood: false,
+      );
+
+      final confirmed = await ReviewItemsSheet.show(
+        context,
+        items: [draft],
+        mealType: AppDateUtils.suggestMealTypeForTime(),
+        headerBadgeText: isFromExternalOff
+            ? 'Open Food Facts'
+            : food.source.label,
+        transcriptOrSummary:
+            'Produto identificado (${food.barcode ?? ''}). Informe a gramatura consumida.',
+      );
+
+      if (confirmed != null && mounted) {
+        await ref.read(dailyLogsProvider.notifier).confirmDraftItems(
+              items: confirmed.items,
+              mealType: confirmed.mealType,
+              saveNewCustomFoods: confirmed.saveCustomFoods,
+            );
+        if (mounted) {
+          AppSnackBar.show(
+            context,
+            '${confirmed.items.first.name} registrado em ${confirmed.mealType.label}!',
+          );
+        }
+      }
+    } finally {
+      _setInFlight(false);
     }
   }
 
@@ -448,6 +658,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // Entry Quick Edit, Delete (with Undo), and Save Meal as Favorite
   // ---------------------------------------------------------------------------
   Future<void> _editExistingEntry(MealLogEntry entry) async {
+    FoodItem? linkedFood;
+    if (entry.foodId != null && entry.foodId!.isNotEmpty) {
+      linkedFood = await ref.read(foodRepositoryProvider).findById(
+            entry.foodId!,
+          );
+    }
+    if (!mounted) return;
+
+    final resolvedSource = resolveNutritionSourceForLog(
+      entry,
+      linkedFood: linkedFood,
+    );
+
     final draft = DraftMealItem(
       tempId: entry.id,
       foodId: entry.foodId,
@@ -460,6 +683,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       fiberPer100g: entry.fiberPer100g,
       householdMeasureNote: entry.notes,
       source: entry.source,
+      nutritionSource: resolvedSource,
+      canSaveAsCustomFood: false,
+      saveAsCustomFood: false,
     );
 
     final updated = await ReviewItemsSheet.show(
@@ -482,14 +708,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     final edited = updated.items.first;
-    await ref.read(dailyLogsProvider.notifier).updateEntry(
-          entry.copyWith(
-            grams: edited.grams,
-            mealType: updated.mealType,
-          ),
-        );
+    final wasSwapped =
+        edited.foodId != entry.foodId || edited.name != entry.foodName;
+    final updatedEntry = applyEditedDraftToMealLog(
+      original: entry,
+      edited: edited,
+      mealType: updated.mealType,
+    );
+
+    await ref.read(dailyLogsProvider.notifier).updateEntry(updatedEntry);
     if (mounted) {
-      AppSnackBar.show(context, 'Porção atualizada');
+      AppSnackBar.show(
+        context,
+        wasSwapped ? 'Registro atualizado' : 'Porção atualizada',
+      );
     }
   }
 
@@ -638,7 +870,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ],
       ),
     );
-    ctrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
 
     if (name != null && name.trim().isNotEmpty && mounted) {
       await ref.read(savedMealsProvider.notifier).saveFromEntries(
@@ -698,6 +930,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         const CredentialsPresence();
     final logsAsync = ref.watch(dailyLogsProvider);
     final totals = ref.watch(dailyTotalsProvider);
+    final pendingAi = ref.watch(pendingAiInputProvider);
 
     final logs = logsAsync.value ?? const <MealLogEntry>[];
     final grouped = <MealType, List<MealLogEntry>>{
@@ -748,6 +981,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         color: AppTheme.emerald,
         onRefresh: () async {
           await ref.read(syncControllerProvider.notifier).syncNow(silent: true);
+          if (!mounted) return;
           await ref.read(dailyLogsProvider.notifier).reload();
         },
         child: ListView(
@@ -784,6 +1018,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onDismiss: () =>
                     ref.read(settingsProvider.notifier).dismissOnboarding(),
               ),
+
+            // Recoverable Pending AI Input Banner (503 / network failure)
+            if (pendingAi != null) ...[
+              _PendingAiRecoveryBanner(
+                pending: pendingAi,
+                busy: _isActionInFlight,
+                onRetry: _retryPendingAiInput,
+                onDismiss: () =>
+                    ref.read(pendingAiInputProvider.notifier).clear(),
+              ),
+              const SizedBox(height: 12),
+            ],
 
             // Executive Calorie Ring & Macro Progress Card
             CalorieRingCard(totals: totals, settings: settings),
@@ -867,12 +1113,97 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       extendBody: true,
       bottomNavigationBar: MultimodalBottomBar(
+        enabled: !_isActionInFlight,
         onVoiceTap: _startVoiceFlow,
         onCameraTap: _startCameraFlow,
         onBarcodeTap: _startBarcodeFlow,
         onSearchTap: () => ManualSearchScreen.open(context, initialTabIndex: 0),
         onFavoritesTap: () =>
             ManualSearchScreen.open(context, initialTabIndex: 1),
+      ),
+    );
+  }
+}
+
+class _PendingAiRecoveryBanner extends StatelessWidget {
+  final PendingAiInput pending;
+  final bool busy;
+  final VoidCallback onRetry;
+  final VoidCallback onDismiss;
+
+  const _PendingAiRecoveryBanner({
+    required this.pending,
+    required this.busy,
+    required this.onRetry,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const Key('home_pending_ai_recovery_banner'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.coral.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppTheme.coral.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.cloud_off_rounded,
+                size: 19,
+                color: AppTheme.coral,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  pending.errorMessage,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('home_pending_ai_dismiss_button'),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                tooltip: 'Descartar entrada preservada',
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: busy ? null : onDismiss,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${pending.inputSummaryLabel}. Reenvie em 1 toque sem precisar gravar ou fotografar de novo.',
+            style: TextStyle(
+              fontSize: 12,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              key: const Key('home_pending_ai_retry_button'),
+              onPressed: busy ? null : onRetry,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('Tentar novamente'),
+            ),
+          ),
+        ],
       ),
     );
   }

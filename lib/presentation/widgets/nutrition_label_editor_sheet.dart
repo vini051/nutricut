@@ -19,12 +19,14 @@ class CustomFoodSaveResult {
 /// OCR or manually via "+ Novo Alimento". Saves to local SQLite & GitHub sync.
 class NutritionLabelEditorSheet extends StatefulWidget {
   final NutritionLabelOcrResult? prefilled;
+  final FoodItem? existingFood;
   final String? initialBarcode;
   final String title;
 
   const NutritionLabelEditorSheet({
     super.key,
     this.prefilled,
+    this.existingFood,
     this.initialBarcode,
     this.title = 'Cadastrar Alimento (por 100g)',
   });
@@ -32,6 +34,7 @@ class NutritionLabelEditorSheet extends StatefulWidget {
   static Future<CustomFoodSaveResult?> show(
     BuildContext context, {
     NutritionLabelOcrResult? prefilled,
+    FoodItem? existingFood,
     String? initialBarcode,
     String? title,
   }) {
@@ -41,11 +44,14 @@ class NutritionLabelEditorSheet extends StatefulWidget {
       useSafeArea: true,
       builder: (_) => NutritionLabelEditorSheet(
         prefilled: prefilled,
+        existingFood: existingFood,
         initialBarcode: initialBarcode,
         title: title ??
-            (prefilled != null
-                ? 'Revisar Rótulo Escaneado'
-                : 'Novo Alimento (por 100g)'),
+            (existingFood != null
+                ? 'Editar Alimento Personalizado'
+                : (prefilled != null
+                    ? 'Revisar Rótulo Escaneado'
+                    : 'Novo Alimento (por 100g)')),
       ),
     );
   }
@@ -60,6 +66,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _brandCtrl;
   late final TextEditingController _categoryCtrl;
+  late final TextEditingController _barcodeCtrl;
   late final TextEditingController _kcalCtrl;
   late final TextEditingController _proteinCtrl;
   late final TextEditingController _carbsCtrl;
@@ -68,32 +75,54 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
   late final TextEditingController _servingGCtrl;
   late final TextEditingController _servingLabelCtrl;
 
+  bool get _isEditing => widget.existingFood != null;
+
   @override
   void initState() {
     super.initState();
+    final e = widget.existingFood;
     final p = widget.prefilled;
-    _nameCtrl = TextEditingController(text: p?.name ?? '');
-    _brandCtrl = TextEditingController(text: p?.brand ?? '');
-    _categoryCtrl = TextEditingController(text: p?.category ?? 'Embalados');
+    _nameCtrl = TextEditingController(text: e?.name ?? p?.name ?? '');
+    _brandCtrl = TextEditingController(text: e?.brand ?? p?.brand ?? '');
+    _categoryCtrl = TextEditingController(
+      text: e?.category ?? p?.category ?? 'Embalados',
+    );
+    _barcodeCtrl = TextEditingController(
+      text: e?.barcode ?? widget.initialBarcode ?? '',
+    );
     _kcalCtrl = TextEditingController(
-      text: p != null ? p.kcalPer100g.toStringAsFixed(1) : '',
+      text: e != null
+          ? e.kcalPer100g.toStringAsFixed(1)
+          : (p != null ? p.kcalPer100g.toStringAsFixed(1) : ''),
     );
     _proteinCtrl = TextEditingController(
-      text: p != null ? p.proteinPer100g.toStringAsFixed(1) : '',
+      text: e != null
+          ? e.proteinPer100g.toStringAsFixed(1)
+          : (p != null ? p.proteinPer100g.toStringAsFixed(1) : ''),
     );
     _carbsCtrl = TextEditingController(
-      text: p != null ? p.carbsPer100g.toStringAsFixed(1) : '',
+      text: e != null
+          ? e.carbsPer100g.toStringAsFixed(1)
+          : (p != null ? p.carbsPer100g.toStringAsFixed(1) : ''),
     );
     _fatCtrl = TextEditingController(
-      text: p != null ? p.fatPer100g.toStringAsFixed(1) : '',
+      text: e != null
+          ? e.fatPer100g.toStringAsFixed(1)
+          : (p != null ? p.fatPer100g.toStringAsFixed(1) : ''),
     );
     _fiberCtrl = TextEditingController(
-      text: p != null ? p.fiberPer100g.toStringAsFixed(1) : '0',
+      text: e != null
+          ? e.fiberPer100g.toStringAsFixed(1)
+          : (p != null ? p.fiberPer100g.toStringAsFixed(1) : '0'),
     );
     _servingGCtrl = TextEditingController(
-      text: p != null ? p.servingG.round().toString() : '100',
+      text: e != null
+          ? e.defaultServingG.round().toString()
+          : (p != null ? p.servingG.round().toString() : '100'),
     );
-    _servingLabelCtrl = TextEditingController(text: p?.servingLabel ?? '');
+    _servingLabelCtrl = TextEditingController(
+      text: e?.defaultServingLabel ?? p?.servingLabel ?? '',
+    );
   }
 
   @override
@@ -101,6 +130,7 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
     _nameCtrl.dispose();
     _brandCtrl.dispose();
     _categoryCtrl.dispose();
+    _barcodeCtrl.dispose();
     _kcalCtrl.dispose();
     _proteinCtrl.dispose();
     _carbsCtrl.dispose();
@@ -112,21 +142,25 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
   }
 
   double _parseNum(TextEditingController ctrl, {double fallback = 0}) {
-    return double.tryParse(ctrl.text.trim().replaceAll(',', '.')) ?? fallback;
+    final parsed = double.tryParse(ctrl.text.trim().replaceAll(',', '.'));
+    if (parsed == null || !parsed.isFinite || parsed < 0) return fallback;
+    return parsed;
   }
 
   void _submit({required bool logImmediately}) {
     if (!_formKey.currentState!.validate()) return;
     AppHaptics.confirm();
+    final existing = widget.existingFood;
     final servingG = _parseNum(_servingGCtrl, fallback: 100).clamp(1.0, 2000.0);
+    final rawBarcode = _barcodeCtrl.text.trim();
     final food = FoodItem(
-      id: 'custom_${const Uuid().v4()}',
+      id: existing?.id ?? 'custom_${const Uuid().v4()}',
       name: _nameCtrl.text.trim(),
       brand: _brandCtrl.text.trim().isEmpty ? null : _brandCtrl.text.trim(),
       category: _categoryCtrl.text.trim().isEmpty
           ? 'Meus Alimentos'
           : _categoryCtrl.text.trim(),
-      barcode: widget.initialBarcode,
+      barcode: rawBarcode.isEmpty ? null : rawBarcode,
       source: FoodSource.custom,
       kcalPer100g: _parseNum(_kcalCtrl),
       proteinPer100g: _parseNum(_proteinCtrl),
@@ -137,7 +171,9 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
       defaultServingLabel: _servingLabelCtrl.text.trim().isEmpty
           ? '1 porção (${servingG.round()}g)'
           : _servingLabelCtrl.text.trim(),
+      aliases: existing?.aliases,
       updatedAt: DateTime.now().toUtc(),
+      deletedAt: null,
     );
     Navigator.of(context).pop(
       CustomFoodSaveResult(food: food, logImmediately: logImmediately),
@@ -239,6 +275,18 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const Key('label_editor_barcode_field'),
+                        controller: _barcodeCtrl,
+                        keyboardType: TextInputType.number,
+                        style: AppTheme.tabular(const TextStyle()),
+                        decoration: const InputDecoration(
+                          labelText: 'Código de barras EAN (opcional)',
+                          hintText: 'Ex: 7891000100103',
+                          prefixIcon: Icon(Icons.qr_code_2_rounded, size: 19),
+                        ),
+                      ),
                       const SizedBox(height: 16),
                       Text(
                         'Valores Nutricionais por 100g / 100ml',
@@ -323,25 +371,34 @@ class _NutritionLabelEditorSheetState extends State<NutritionLabelEditorSheet> {
                     color: scheme.surfaceContainerLow,
                     border: Border(top: BorderSide(color: scheme.outline)),
                   ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () => _submit(logImmediately: false),
-                          child: const Text('Apenas Salvar'),
+                  child: _isEditing
+                      ? SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: () => _submit(logImmediately: false),
+                            icon: const Icon(Icons.check_rounded),
+                            label: const Text('Salvar Alterações'),
+                          ),
+                        )
+                      : Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: () => _submit(logImmediately: false),
+                                child: const Text('Apenas Salvar'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              flex: 2,
+                              child: FilledButton.icon(
+                                onPressed: () => _submit(logImmediately: true),
+                                icon: const Icon(Icons.add_task_rounded),
+                                label: const Text('Salvar e Registrar'),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        flex: 2,
-                        child: FilledButton.icon(
-                          onPressed: () => _submit(logImmediately: true),
-                          icon: const Icon(Icons.add_task_rounded),
-                          label: const Text('Salvar e Registrar'),
-                        ),
-                      ),
-                    ],
-                  ),
                 ),
               ],
             ),
