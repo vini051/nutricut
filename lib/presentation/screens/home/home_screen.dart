@@ -17,6 +17,7 @@ import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/user_settings.dart';
+import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/onboarding/setup_banner.dart';
 import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
@@ -26,6 +27,7 @@ import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
 import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
+import 'package:nutricut/presentation/widgets/copy_meal_sheet.dart';
 import 'package:nutricut/presentation/widgets/meal_section_card.dart';
 import 'package:nutricut/presentation/widgets/multimodal_bottom_bar.dart';
 import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
@@ -956,66 +958,110 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Future<void> _saveMealAsFavorite(
+  Future<void> _copyMealTo(
+    MealType sourceMealType,
+    List<MealLogEntry> entries,
+  ) async {
+    final selectedDate = ref.read(selectedDateProvider);
+    final res = await CopyMealSheet.showCopyTo(
+      context,
+      sourceEntries: entries,
+      sourceDate: selectedDate,
+      sourceMealType: sourceMealType,
+    );
+    if (res == null || !mounted) return;
+
+    final copied = await ref.read(dailyLogsProvider.notifier).copyMealEntries(
+          sourceEntries: res.entries,
+          targetDate: res.targetDate,
+          targetMealType: res.targetMealType,
+        );
+    if (!mounted || copied.isEmpty) return;
+
+    final dayLabel = AppDateUtils.friendlyDateLabel(res.targetDate);
+    AppSnackBar.show(
+      context,
+      copied.length == 1
+          ? '1 item copiado para ${res.targetMealType.label} ($dayLabel)'
+          : '${copied.length} itens copiados para ${res.targetMealType.label} ($dayLabel)',
+    );
+  }
+
+  Future<void> _copyFromYesterday(
+    MealType mealType,
+    List<MealLogEntry> yesterdayEntries,
+  ) async {
+    if (yesterdayEntries.isEmpty) return;
+    await AppHaptics.confirm();
+    if (!mounted) return;
+
+    final selectedDate = ref.read(selectedDateProvider);
+    final copied = await ref.read(dailyLogsProvider.notifier).copyMealEntries(
+          sourceEntries: yesterdayEntries,
+          targetDate: selectedDate,
+          targetMealType: mealType,
+        );
+    if (!mounted || copied.isEmpty) return;
+
+    AppSnackBar.show(
+      context,
+      copied.length == 1
+          ? '1 item copiado de ontem'
+          : '${copied.length} itens copiados de ontem',
+    );
+  }
+
+  Future<void> _copyFromOtherDay(MealType targetMealType) async {
+    final selectedDate = ref.read(selectedDateProvider);
+    final mealRepo = ref.read(mealLogRepositoryProvider);
+    final res = await CopyMealSheet.showCopyFrom(
+      context,
+      targetDate: selectedDate,
+      targetMealType: targetMealType,
+      loadLogsForDate: (iso) => mealRepo.getLogsForDate(iso),
+    );
+    if (res == null || !mounted) return;
+
+    final copied = await ref.read(dailyLogsProvider.notifier).copyMealEntries(
+          sourceEntries: res.entries,
+          targetDate: res.targetDate,
+          targetMealType: res.targetMealType,
+        );
+    if (!mounted || copied.isEmpty) return;
+
+    AppSnackBar.show(
+      context,
+      copied.length == 1
+          ? '1 item copiado para ${targetMealType.label}'
+          : '${copied.length} itens copiados para ${targetMealType.label}',
+    );
+  }
+
+  Future<void> _saveMealAsRecipe(
     MealType mealType,
     List<MealLogEntry> entries,
   ) async {
-    final ctrl = TextEditingController(text: '${mealType.label} Padrão');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Salvar Prato Favorito'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Salva os ${entries.length} itens desta refeição para lançamento em 1 toque.',
-              style: TextStyle(
-                fontSize: 13,
-                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: ctrl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: 'Nome do prato',
-                hintText: 'Ex: Almoço Cutting Frango + Arroz',
-              ),
-              onSubmitted: (v) => Navigator.of(ctx).pop(v),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(null),
-            child: const Text('Cancelar'),
+    if (entries.isEmpty) return;
+    final drafts = entries
+        .map(
+          (e) => DraftMealItem(
+            tempId: const Uuid().v4(),
+            foodId: e.foodId,
+            name: e.foodName,
+            grams: e.grams,
+            kcalPer100g: e.kcalPer100g,
+            proteinPer100g: e.proteinPer100g,
+            carbsPer100g: e.carbsPer100g,
+            fatPer100g: e.fatPer100g,
+            fiberPer100g: e.fiberPer100g,
+            householdMeasureNote: e.notes,
+            source: e.source,
+            nutritionSource: resolveNutritionSourceForLog(e),
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
-            child: const Text('Salvar'),
-          ),
-        ],
-      ),
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
+        )
+        .toList();
 
-    if (name != null && name.trim().isNotEmpty && mounted) {
-      await ref.read(savedMealsProvider.notifier).saveFromEntries(
-            name: name.trim(),
-            mealType: mealType,
-            entries: entries,
-          );
-      await AppHaptics.confirm();
-      if (mounted) {
-        AppSnackBar.show(
-          context,
-          'Prato "${name.trim()}" salvo nos Favoritos!',
-        );
-      }
-    }
+    await _openRecipeEditorFromReviewItems(drafts, mealType: mealType);
   }
 
   void _showErrorSnackBar(Object error) {
@@ -1048,6 +1094,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ref.watch(credentialsPresenceProvider).value ??
         const CredentialsPresence();
     final logsAsync = ref.watch(dailyLogsProvider);
+    final yesterdayLogs = ref.watch(yesterdayLogsProvider).value ?? const [];
     final totals = ref.watch(dailyTotalsProvider);
     final pendingAi = ref.watch(pendingAiInputProvider);
 
@@ -1057,6 +1104,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     };
     for (final entry in logs) {
       grouped[entry.mealType]!.add(entry);
+    }
+
+    final groupedYesterday = <MealType, List<MealLogEntry>>{
+      for (final type in MealType.values) type: [],
+    };
+    for (final entry in yesterdayLogs) {
+      groupedYesterday[entry.mealType]!.add(entry);
     }
 
     return Scaffold(
@@ -1210,6 +1264,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             // Grouped Daily Meal Sections
             ...MealType.values.map((mealType) {
               final mealEntries = grouped[mealType] ?? const [];
+              final yesterdayEntries = groupedYesterday[mealType] ?? const [];
               return Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: MealSectionCard(
@@ -1222,8 +1277,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onEditEntry: _editExistingEntry,
                   onDeleteEntry: _deleteEntry,
                   onLongPressEntry: _showEntryContextMenu,
-                  onSaveAsFavorite: () =>
-                      _saveMealAsFavorite(mealType, mealEntries),
+                  onCopyMealTo: () => _copyMealTo(mealType, mealEntries),
+                  onSaveAsRecipe: () => _saveMealAsRecipe(mealType, mealEntries),
+                  onCopyFromYesterday: yesterdayEntries.isNotEmpty
+                      ? () => _copyFromYesterday(mealType, yesterdayEntries)
+                      : null,
+                  onCopyFromOtherDay: () => _copyFromOtherDay(mealType),
                 ),
               );
             }),
@@ -1236,9 +1295,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         onVoiceTap: _startVoiceFlow,
         onCameraTap: _startCameraFlow,
         onBarcodeTap: _startBarcodeFlow,
-        onSearchTap: () => ManualSearchScreen.open(context, initialTabIndex: 0),
-        onFavoritesTap: () =>
-            ManualSearchScreen.open(context, initialTabIndex: 1),
+        onSearchTap: () => ManualSearchScreen.open(context),
+        onRecipesTap: () => ManualSearchScreen.open(
+          context,
+          initialFilter: FoodSourceFilter.recipes,
+        ),
       ),
     );
   }

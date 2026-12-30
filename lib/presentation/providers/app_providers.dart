@@ -16,18 +16,15 @@ import 'package:nutricut/data/remote/open_food_facts_service.dart';
 import 'package:nutricut/data/remote/web_nutrition_search_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
-import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
 import 'package:nutricut/data/repositories/settings_repository_impl.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/domain/entities/user_settings.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/domain/repositories/meal_log_repository.dart';
-import 'package:nutricut/domain/repositories/saved_meal_repository.dart';
 
 // -----------------------------------------------------------------------------
 // Infrastructure & Service Providers
@@ -49,10 +46,6 @@ final foodRepositoryProvider = Provider<FoodRepository>(
 
 final mealLogRepositoryProvider = Provider<MealLogRepository>(
   (ref) => MealLogRepositoryImpl(ref.watch(appDatabaseProvider)),
-);
-
-final savedMealRepositoryProvider = Provider<SavedMealRepository>(
-  (ref) => SavedMealRepositoryImpl(ref.watch(appDatabaseProvider)),
 );
 
 final settingsRepositoryProvider = Provider<SettingsRepositoryImpl>(
@@ -97,7 +90,6 @@ final githubSyncServiceProvider = Provider<GitHubSyncService>(
     secureStorage: ref.watch(secureStorageProvider),
     mealLogRepo: ref.watch(mealLogRepositoryProvider),
     foodRepo: ref.watch(foodRepositoryProvider),
-    savedMealRepo: ref.watch(savedMealRepositoryProvider),
     settingsRepo: ref.watch(settingsRepositoryProvider),
   ),
 );
@@ -445,28 +437,53 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
   }
 
-  Future<void> logSavedMeal(SavedMeal meal, {MealType? overrideMealType}) async {
-    final drafts = meal.items
+  /// Copies [sourceEntries] into [targetDate] + [targetMealType], stamping fresh
+  /// UUID v4 identifiers, `syncedAt = null`, and current UTC `createdAt`/`updatedAt`
+  /// while preserving exact grams, foodId, foodName, source, notes, and macros.
+  Future<List<MealLogEntry>> copyMealEntries({
+    required List<MealLogEntry> sourceEntries,
+    required DateTime targetDate,
+    required MealType targetMealType,
+  }) async {
+    if (sourceEntries.isEmpty) return const [];
+
+    final now = DateTime.now().toUtc();
+    final targetIsoDate = AppDateUtils.toIsoDate(targetDate);
+    final copies = sourceEntries
+        .where((e) => !e.isDeleted)
         .map(
-          (item) => DraftMealItem(
-            tempId: _uuid.v4(),
-            foodId: item.foodId,
-            name: item.foodName,
-            grams: item.grams,
-            kcalPer100g: item.kcalPer100g,
-            proteinPer100g: item.proteinPer100g,
-            carbsPer100g: item.carbsPer100g,
-            fatPer100g: item.fatPer100g,
-            fiberPer100g: item.fiberPer100g,
-            source: 'favorite',
+          (e) => MealLogEntry(
+            id: _uuid.v4(),
+            date: targetIsoDate,
+            mealType: targetMealType,
+            foodId: e.foodId,
+            foodName: e.foodName,
+            grams: e.grams,
+            kcalPer100g: e.kcalPer100g,
+            proteinPer100g: e.proteinPer100g,
+            carbsPer100g: e.carbsPer100g,
+            fatPer100g: e.fatPer100g,
+            fiberPer100g: e.fiberPer100g,
+            source: e.source,
+            notes: e.notes,
+            createdAt: now,
+            updatedAt: now,
+            deletedAt: null,
+            syncedAt: null,
           ),
         )
         .toList();
 
-    await confirmDraftItems(
-      items: drafts,
-      mealType: overrideMealType ?? meal.defaultMealType,
-    );
+    if (copies.isEmpty) return const [];
+
+    await ref.read(mealLogRepositoryProvider).saveEntries(copies);
+
+    final activeDate = ref.read(selectedDateProvider);
+    if (AppDateUtils.isSameDay(activeDate, targetDate)) {
+      await reload();
+    }
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+    return copies;
   }
 
   Future<void> reload() async {
@@ -482,70 +499,25 @@ final dailyLogsProvider =
       DailyLogsNotifier.new,
     );
 
+/// Previous day's logs (`selectedDate - 1 day`) used to conditionally expose
+/// the 1-tap **"Copiar de ontem"** shortcut on empty meal sections.
+final yesterdayLogsProvider = FutureProvider<List<MealLogEntry>>((ref) async {
+  final selectedDate = ref.watch(selectedDateProvider);
+  ref.watch(dailyLogsProvider);
+  final yesterday = DateTime(
+    selectedDate.year,
+    selectedDate.month,
+    selectedDate.day - 1,
+  );
+  final iso = AppDateUtils.toIsoDate(yesterday);
+  return ref.watch(mealLogRepositoryProvider).getLogsForDate(iso);
+});
+
 /// Computed daily macro totals from `dailyLogsProvider`.
 final dailyTotalsProvider = Provider<MacroTotals>((ref) {
   final logs = ref.watch(dailyLogsProvider).value ?? const [];
   return MacroTotals.fromEntries(logs);
 });
-
-// -----------------------------------------------------------------------------
-// Saved Favorite Meals Provider
-// -----------------------------------------------------------------------------
-
-class SavedMealsNotifier extends AsyncNotifier<List<SavedMeal>> {
-  static const _uuid = Uuid();
-
-  @override
-  Future<List<SavedMeal>> build() async {
-    return ref.watch(savedMealRepositoryProvider).getSavedMeals();
-  }
-
-  Future<void> saveFromEntries({
-    required String name,
-    required MealType mealType,
-    required List<MealLogEntry> entries,
-  }) async {
-    final meal = SavedMeal(
-      id: _uuid.v4(),
-      name: name.trim(),
-      defaultMealType: mealType,
-      items: entries
-          .map(
-            (e) => SavedMealItem(
-              foodId: e.foodId,
-              foodName: e.foodName,
-              grams: e.grams,
-              kcalPer100g: e.kcalPer100g,
-              proteinPer100g: e.proteinPer100g,
-              carbsPer100g: e.carbsPer100g,
-              fatPer100g: e.fatPer100g,
-              fiberPer100g: e.fiberPer100g,
-            ),
-          )
-          .toList(),
-      updatedAt: DateTime.now().toUtc(),
-    );
-    await ref.read(savedMealRepositoryProvider).saveSavedMeal(meal);
-    await reload();
-    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
-  }
-
-  Future<void> deleteSavedMeal(String id) async {
-    await ref.read(savedMealRepositoryProvider).softDeleteSavedMeal(id);
-    await reload();
-    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
-  }
-
-  Future<void> reload() async {
-    final fresh = await ref.read(savedMealRepositoryProvider).getSavedMeals();
-    state = AsyncData(fresh);
-  }
-}
-
-final savedMealsProvider =
-    AsyncNotifierProvider<SavedMealsNotifier, List<SavedMeal>>(
-      SavedMealsNotifier.new,
-    );
 
 // -----------------------------------------------------------------------------
 // GitHub Sync Orchestrator Provider (Startup Pull + Background Retry Queue)
@@ -692,7 +664,6 @@ class SyncController extends Notifier<SyncStatusState> {
       if (report.pulledFiles > 0) {
         await ref.read(settingsProvider.notifier).reload();
         await ref.read(dailyLogsProvider.notifier).reload();
-        await ref.read(savedMealsProvider.notifier).reload();
       }
       if (_disposed) return report;
 
@@ -762,7 +733,6 @@ class SyncController extends Notifier<SyncStatusState> {
       if (!_disposed) {
         await ref.read(settingsProvider.notifier).reload();
         await ref.read(dailyLogsProvider.notifier).reload();
-        await ref.read(savedMealsProvider.notifier).reload();
       }
       if (!_disposed) {
         state = SyncStatusState(
