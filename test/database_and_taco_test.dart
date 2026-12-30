@@ -12,6 +12,7 @@ import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/saved_meal.dart';
+import 'package:nutricut/domain/repositories/food_repository.dart';
 
 void main() {
   setUpAll(() {
@@ -641,6 +642,147 @@ void main() {
         );
         final postFood = await foodRepo.findById('post_v4_custom');
         expect(postFood?.syncedAt, isNull);
+      },
+    );
+  });
+
+  group('Patch Cirúrgico — Ordenação mais recente primeiro na aba Meus', () {
+    test(
+      'empty search on FoodSourceFilter.custom returns [C, B, A] strictly by updated_at DESC regardless of meal_logs on A',
+      () async {
+        final appDb = await createInMemoryDb();
+        addTearDown(appDb.close);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+        final logRepo = MealLogRepositoryImpl(appDb);
+
+        final tA = DateTime.utc(2026, 12, 20, 10, 0);
+        final tB = DateTime.utc(2026, 12, 25, 10, 0);
+        final tC = DateTime.utc(2026, 12, 29, 18, 0);
+
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'custom_a',
+            name: 'Alimento A Antigo',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 100,
+            proteinPer100g: 10,
+            carbsPer100g: 10,
+            fatPer100g: 2,
+            updatedAt: tA,
+          ),
+        );
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'custom_b',
+            name: 'Alimento B Intermediário',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 120,
+            proteinPer100g: 12,
+            carbsPer100g: 12,
+            fatPer100g: 3,
+            updatedAt: tB,
+          ),
+        );
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'custom_c',
+            name: 'Alimento C Recente',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 140,
+            proteinPer100g: 14,
+            carbsPer100g: 14,
+            fatPer100g: 4,
+            updatedAt: tC,
+          ),
+        );
+
+        // Log consumption ONLY for oldest item A (very recent log timestamp!)
+        await logRepo.saveEntries([
+          MealLogEntry(
+            id: 'log_only_a',
+            date: '2026-12-29',
+            mealType: MealType.lunch,
+            foodId: 'custom_a',
+            foodName: 'Alimento A Antigo',
+            grams: 100,
+            kcalPer100g: 100,
+            proteinPer100g: 10,
+            carbsPer100g: 10,
+            fatPer100g: 2,
+            createdAt: DateTime.utc(2026, 12, 29, 23, 0),
+            updatedAt: DateTime.utc(2026, 12, 29, 23, 0),
+          ),
+        ]);
+
+        // Filter Meus + empty query MUST return strictly [C, B, A]
+        final meusList = await foodRepo.searchFoods(
+          '',
+          filter: FoodSourceFilter.custom,
+        );
+        expect(
+          meusList.map((f) => f.id).toList(),
+          ['custom_c', 'custom_b', 'custom_a'],
+        );
+
+        // Filter Todos + empty query preserves recently-logged prioritization (A first!)
+        final allList = await foodRepo.searchFoods(
+          '',
+          filter: FoodSourceFilter.all,
+        );
+        expect(allList.first.id, 'custom_a');
+      },
+    );
+
+    test(
+      'non-empty text query in Meus preserves lexical relevance (matchScore) over creation date',
+      () async {
+        final appDb = await createInMemoryDb();
+        addTearDown(appDb.close);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+
+        // Older exact match ("Iogurte") vs newer partial match with extra nouns
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'custom_exact_old',
+            name: 'Iogurte',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 60,
+            proteinPer100g: 10,
+            carbsPer100g: 4,
+            fatPer100g: 0.5,
+            updatedAt: DateTime.utc(2026, 12, 10, 10, 0),
+          ),
+        );
+        await foodRepo.saveFood(
+          FoodItem(
+            id: 'custom_partial_new',
+            name: 'Bolo Especial Cobertura de Iogurte Natural',
+            category: 'Meus Alimentos',
+            source: FoodSource.custom,
+            kcalPer100g: 220,
+            proteinPer100g: 6,
+            carbsPer100g: 30,
+            fatPer100g: 8,
+            updatedAt: DateTime.utc(2026, 12, 29, 18, 0),
+          ),
+        );
+
+        final results = await foodRepo.searchFoodsScored(
+          'iogurte',
+          filter: FoodSourceFilter.custom,
+        );
+        expect(results.length, 2);
+        expect(results.first.item.id, 'custom_exact_old');
+        expect(
+          results.first.matchScore,
+          greaterThan(results.last.matchScore),
+        );
       },
     );
   });

@@ -114,7 +114,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       filter: _sourceFilter,
     );
     Set<String> recentIds = const {};
-    if (query.trim().isEmpty) {
+    if (query.trim().isEmpty && _sourceFilter != FoodSourceFilter.custom) {
       final recent = await foodRepo.getRecentlyLoggedFoods(
         limit: 12,
         filter: _sourceFilter,

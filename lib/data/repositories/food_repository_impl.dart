@@ -91,6 +91,26 @@ class FoodRepositoryImpl implements FoodRepository {
     final filterSql = _sourceFilterClause(filter);
 
     if (profile.normalizedQuery.isEmpty) {
+      if (filter == FoodSourceFilter.custom) {
+        final rows = await db.rawQuery(
+          '''
+          SELECT * FROM foods
+          WHERE deleted_at IS NULL$filterSql
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?
+          ''',
+          [limit],
+        );
+        return [
+          for (final row in rows)
+            ScoredFoodItem(
+              item: FoodItem.fromDbMap(row),
+              rawScore: 1,
+              matchScore: 1.0,
+            ),
+        ];
+      }
+
       final recent = await getRecentlyLoggedFoods(
         limit: math.min(limit, 12),
         filter: filter,
@@ -199,12 +219,15 @@ class FoodRepositoryImpl implements FoodRepository {
     }
 
     // Pure lexical relevance ordering — NO indiscriminate bias pinning all
-    // CUSTOM entries above better TACO matches.
+    // CUSTOM entries above better TACO matches. Timestamp DESC breaks exact ties.
     scored.sort((a, b) {
       final byScore = b.rawScore.compareTo(a.rawScore);
       if (byScore != 0) return byScore;
       final byMatch = b.matchScore.compareTo(a.matchScore);
       if (byMatch != 0) return byMatch;
+      final byUpdated =
+          b.item.updatedAt.toUtc().compareTo(a.item.updatedAt.toUtc());
+      if (byUpdated != 0) return byUpdated;
       final byLen = a.item.name.length.compareTo(b.item.name.length);
       if (byLen != 0) return byLen;
       return a.item.name.compareTo(b.item.name);
