@@ -756,7 +756,8 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                             key: const Key('review_scrollable_actions_row'),
                             children: [
                               Expanded(
-                                child: OutlinedButton.icon(
+                                flex: activeItems.length >= 2 ? 43 : 1,
+                                child: OutlinedButton(
                                   key: const Key('review_add_from_base_button'),
                                   onPressed: _addItemFromBase,
                                   style: OutlinedButton.styleFrom(
@@ -766,21 +767,38 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                         alpha: 0.45,
                                       ),
                                     ),
+                                    minimumSize: const Size(0, 40),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 11,
+                                      horizontal: 8,
+                                      vertical: 10,
                                     ),
                                     shape: RoundedRectangleBorder(
                                       borderRadius: BorderRadius.circular(14),
                                     ),
                                   ),
-                                  icon: const Icon(Icons.add_rounded, size: 17),
-                                  label: const Text(
-                                    'Adicionar da base',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w700,
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        const Icon(Icons.add_rounded, size: 16),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          activeItems.length >= 2
+                                              ? 'Adicionar'
+                                              : 'Adicionar da base',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          style: const TextStyle(
+                                            fontSize: 12.0,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
@@ -788,7 +806,8 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                               if (activeItems.length >= 2) ...[
                                 const SizedBox(width: 8),
                                 Expanded(
-                                  child: OutlinedButton.icon(
+                                  flex: 57,
+                                  child: OutlinedButton(
                                     key: const Key(
                                       'review_group_as_recipe_button',
                                     ),
@@ -799,9 +818,12 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                           alpha: 0.5,
                                         ),
                                       ),
+                                      minimumSize: const Size(0, 40),
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
                                       padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 11,
+                                        horizontal: 8,
+                                        vertical: 10,
                                       ),
                                       shape: RoundedRectangleBorder(
                                         borderRadius: BorderRadius.circular(14),
@@ -824,16 +846,28 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                                               ),
                                             );
                                           },
-                                    icon: const Icon(
-                                      Icons.menu_book_rounded,
-                                      size: 16,
-                                    ),
-                                    label: const Text(
-                                      'Agrupar como Receita',
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w700,
+                                    child: const FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            Icons.menu_book_rounded,
+                                            size: 16,
+                                          ),
+                                          SizedBox(width: 4),
+                                          Text(
+                                            'Criar Receita',
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            style: TextStyle(
+                                              fontSize: 12.0,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ),
