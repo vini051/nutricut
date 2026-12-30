@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
+import 'package:nutricut/data/local/secure_storage_service.dart';
 import 'package:nutricut/data/remote/open_food_facts_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
@@ -12,6 +13,20 @@ import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
+
+class _FakeSecureStorage extends SecureStorageService {
+  final String? geminiKey;
+  _FakeSecureStorage({this.geminiKey});
+
+  @override
+  Future<String?> getGeminiApiKey() async {
+    final trimmed = geminiKey?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  @override
+  Future<bool> hasGeminiApiKey() async => (await getGeminiApiKey()) != null;
+}
 
 class _InMemoryBarcodeFoodRepo implements FoodRepository {
   final List<FoodItem> savedFoods = [];
@@ -200,6 +215,9 @@ void main() {
               foodRepositoryProvider.overrideWithValue(fakeRepo),
               openFoodFactsServiceProvider.overrideWithValue(offMock),
               syncControllerProvider.overrideWith(_NoOpSyncController.new),
+              secureStorageProvider.overrideWithValue(
+                _FakeSecureStorage(geminiKey: 'AIzaSyTestConfiguredKey'),
+              ),
             ],
             child: MaterialApp(
               theme: AppTheme.darkTheme(),
@@ -405,6 +423,11 @@ void main() {
 
         await tester.pumpWidget(
           ProviderScope(
+            overrides: [
+              secureStorageProvider.overrideWithValue(
+                _FakeSecureStorage(geminiKey: 'AIzaSyTestConfiguredKey'),
+              ),
+            ],
             child: MaterialApp(
               theme: AppTheme.darkTheme(),
               home: Scaffold(

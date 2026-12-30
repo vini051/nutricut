@@ -12,6 +12,7 @@ import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 
 class CustomFoodSaveResult {
   final FoodItem food;
@@ -380,6 +381,13 @@ class _NutritionLabelEditorSheetState
     });
 
     try {
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'ler rótulos com IA',
+      );
+      if (!hasKey || !mounted) return;
+
       final NutritionLabelOcrResult? ocr;
       if (widget.onReadLabelWithAiOverride != null) {
         setState(() {
@@ -390,18 +398,6 @@ class _NutritionLabelEditorSheetState
           currentBarcode: preservedBarcode.isEmpty ? null : preservedBarcode,
         );
       } else {
-        final hasKey =
-            await ref.read(secureStorageProvider).hasGeminiApiKey();
-        if (!mounted) return;
-        if (!hasKey) {
-          setState(() {
-            _assistNotice =
-                'Configure sua GEMINI_API_KEY nas Configurações para usar a leitura de rótulo por IA.';
-            _assistNoticeIsWarning = true;
-          });
-          return;
-        }
-
         final source = await _pickLabelImageSource();
         if (!mounted || source == null) return;
 

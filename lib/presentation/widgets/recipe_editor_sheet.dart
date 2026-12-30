@@ -14,6 +14,7 @@ import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/recipe_ingredient.dart';
 import 'package:nutricut/domain/services/recipe_nutrition_calculator.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
@@ -280,21 +281,17 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
 
     setState(() => _isDictating = true);
     try {
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'ditar receitas por voz',
+      );
+      if (!hasKey || !mounted) return;
+
       final AiRecipeParseResult? parsed;
       if (widget.onDictateRecipeOverride != null) {
         parsed = await widget.onDictateRecipeOverride!(context);
       } else {
-        final hasKey =
-            await ref.read(secureStorageProvider).hasGeminiApiKey();
-        if (!mounted) return;
-        if (!hasKey) {
-          AppSnackBar.showWarning(
-            context,
-            'Configure sua GEMINI_API_KEY nas Configurações para ditar receitas por voz.',
-          );
-          return;
-        }
-
         final granted =
             await PermissionService.ensureMicrophonePermission(context);
         if (!granted || !mounted) return;

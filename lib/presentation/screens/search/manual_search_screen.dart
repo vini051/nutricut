@@ -13,6 +13,7 @@ import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
@@ -236,6 +237,20 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       _failedAiQuery = null;
       _failedAiError = null;
     });
+
+    final hasKey = await ensureGeminiApiKeyConfigured(
+      context,
+      ref,
+      featureLabel: 'estimar alimentos com IA',
+    );
+    if (!hasKey || !mounted) {
+      if (mounted) {
+        setState(() => _isEstimatingAi = false);
+      } else {
+        _isEstimatingAi = false;
+      }
+      return;
+    }
 
     final settings = await ref.read(settingsProvider.future);
     if (!mounted) {

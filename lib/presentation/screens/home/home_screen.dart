@@ -22,6 +22,7 @@ import 'package:nutricut/presentation/screens/onboarding/setup_banner.dart';
 import 'package:nutricut/presentation/screens/scanner/barcode_scanner_screen.dart';
 import 'package:nutricut/presentation/screens/search/manual_search_screen.dart';
 import 'package:nutricut/presentation/screens/settings/settings_screen.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
 import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
@@ -83,14 +84,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (_isActionInFlight) return;
     _setInFlight(true);
     try {
-      final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
-      if (!hasKey) {
-        if (!mounted) return;
-        _showMissingGeminiKeySnackBar();
-        return;
-      }
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'usar voz e visão IA',
+      );
+      if (!hasKey || !mounted) return;
 
-      if (!mounted) return;
       final granted = await PermissionService.ensureMicrophonePermission(
         context,
       );
@@ -339,14 +339,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (_isActionInFlight) return;
     _setInFlight(true);
     try {
-      final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
-      if (!hasKey) {
-        if (!mounted) return;
-        _showMissingGeminiKeySnackBar();
-        return;
-      }
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'usar voz e visão IA',
+      );
+      if (!hasKey || !mounted) return;
 
-    if (!mounted) return;
     final choice = await showModalBottomSheet<_VisionChoice>(
       context: context,
       builder: (ctx) {
@@ -636,12 +635,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// Launches the nutrition label photo OCR flow directly (used when the user
   /// taps "Ler rótulo com IA" from BarcodeScannerScreen's not-found panel).
   Future<void> _startDirectLabelPhotoFlow({String? initialBarcode}) async {
-    final hasKey = await ref.read(secureStorageProvider).hasGeminiApiKey();
-    if (!hasKey) {
-      if (mounted) _showMissingGeminiKeySnackBar();
-      return;
-    }
-    if (!mounted) return;
+    final hasKey = await ensureGeminiApiKeyConfigured(
+      context,
+      ref,
+      featureLabel: 'ler rótulos com IA',
+    );
+    if (!hasKey || !mounted) return;
 
     final usesCamera = !_isDesktop;
     if (usesCamera) {
@@ -1017,17 +1016,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         );
       }
     }
-  }
-
-  void _showMissingGeminiKeySnackBar() {
-    AppSnackBar.show(
-      context,
-      'Configure sua GEMINI_API_KEY nas Configurações para usar voz e visão IA.',
-      action: SnackBarAction(
-        label: 'Configurar',
-        onPressed: () => SettingsScreen.open(context),
-      ),
-    );
   }
 
   void _showErrorSnackBar(Object error) {

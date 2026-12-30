@@ -9,6 +9,7 @@ import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 
 /// Deterministic finite state machine for [BarcodeScannerScreen] eliminating
@@ -279,11 +280,26 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
     unawaited(_resumeScanner());
   }
 
-  void _requestLabelOcrWithAi() {
-    AppHaptics.selection();
-    Navigator.of(context).pop(
-      BarcodeScanOutcome.scanLabelWithAi(barcode: _activeBarcode),
-    );
+  bool _isCheckingAiKey = false;
+
+  Future<void> _requestLabelOcrWithAi() async {
+    if (_isCheckingAiKey) return;
+    _isCheckingAiKey = true;
+    try {
+      await AppHaptics.selection();
+      if (!mounted) return;
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'ler rótulos com IA',
+      );
+      if (!hasKey || !mounted) return;
+      Navigator.of(context).pop(
+        BarcodeScanOutcome.scanLabelWithAi(barcode: _activeBarcode),
+      );
+    } finally {
+      _isCheckingAiKey = false;
+    }
   }
 
   Future<void> _createManualFoodForBarcode() async {
