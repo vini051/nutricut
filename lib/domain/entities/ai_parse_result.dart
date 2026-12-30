@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
+import 'package:nutricut/domain/entities/recipe_ingredient.dart';
 
 double _safeScalePer100g(double per100g, double grams) {
   if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
@@ -282,6 +283,45 @@ class DraftMealItem {
       alternatives: alternatives,
     );
   }
+
+  RecipeIngredient toRecipeIngredient() => RecipeIngredient(
+        id: tempId,
+        foodId: foodId,
+        name: name,
+        source: nutritionSource.apiValue,
+        grams: grams,
+        kcalPer100g: kcalPer100g,
+        proteinPer100g: proteinPer100g,
+        carbsPer100g: carbsPer100g,
+        fatPer100g: fatPer100g,
+        fiberPer100g: fiberPer100g,
+      );
+
+  factory DraftMealItem.fromRecipeIngredient(
+    RecipeIngredient ingredient, {
+    List<NutritionAlternative> alternatives = const [],
+  }) {
+    final safeGrams =
+        (ingredient.grams.isFinite && ingredient.grams > 0)
+            ? ingredient.grams
+            : 100.0;
+    return DraftMealItem(
+      tempId: ingredient.id,
+      foodId: ingredient.foodId,
+      name: ingredient.name,
+      grams: safeGrams,
+      kcalPer100g: ingredient.kcalPer100g,
+      proteinPer100g: ingredient.proteinPer100g,
+      carbsPer100g: ingredient.carbsPer100g,
+      fatPer100g: ingredient.fatPer100g,
+      fiberPer100g: ingredient.fiberPer100g,
+      source: 'recipe',
+      nutritionSource: NutritionDataSource.fromApiValue(ingredient.source),
+      canSaveAsCustomFood: false,
+      saveAsCustomFood: false,
+      alternatives: alternatives,
+    );
+  }
 }
 
 /// Resolves the exact subset of items that "Só salvar na base (N)" will save
@@ -310,6 +350,30 @@ class AiMealParseResult {
     required this.suggestedMealType,
     required this.items,
     this.confidenceNote,
+  });
+}
+
+/// Result returned by Gemini audio or text parsing in Recipe Mode.
+/// Extracts all full-pot ingredients, estimated ready yield, and suggested
+/// immediate serving portion so `RecipeEditorSheet` can materialize density
+/// deterministically in Dart.
+class AiRecipeParseResult {
+  final String? verbatimTranscript;
+  final String recipeName;
+  final double estimatedYieldG;
+  final double suggestedPortionG;
+  final String? notes;
+  final MealType suggestedMealType;
+  final List<DraftMealItem> ingredients;
+
+  const AiRecipeParseResult({
+    this.verbatimTranscript,
+    required this.recipeName,
+    required this.estimatedYieldG,
+    required this.suggestedPortionG,
+    this.notes,
+    required this.suggestedMealType,
+    required this.ingredients,
   });
 }
 
@@ -376,11 +440,16 @@ class NutritionLabelOcrResult {
 
 enum PendingAiInputKind { audio, dishPhoto, labelPhoto, text }
 
+/// Distinguishes standard meal logging vs. recipe materialization so 1-tap
+/// retry after HTTP 503 re-enters the exact originating pipeline and sheet.
+enum PendingAiTargetMode { meal, recipe }
+
 /// Preserves captured audio bytes, photo bytes, or free text when Gemini fails
 /// after all transient retries (e.g., persistent HTTP 503 or offline network),
 /// allowing 1-tap retry without forcing the user to re-record or re-shoot.
 class PendingAiInput {
   final PendingAiInputKind kind;
+  final PendingAiTargetMode targetMode;
   final Uint8List? bytes;
   final String? mimeType;
   final Duration? audioDuration;
@@ -391,6 +460,7 @@ class PendingAiInput {
 
   const PendingAiInput({
     required this.kind,
+    this.targetMode = PendingAiTargetMode.meal,
     this.bytes,
     this.mimeType,
     this.audioDuration,
@@ -400,15 +470,18 @@ class PendingAiInput {
     required this.failedAt,
   });
 
+  bool get isRecipeMode => targetMode == PendingAiTargetMode.recipe;
+
   String get inputSummaryLabel {
     switch (kind) {
       case PendingAiInputKind.audio:
         final secs = audioDuration?.inSeconds ?? 0;
         final m = (secs ~/ 60).toString().padLeft(2, '0');
         final s = (secs % 60).toString().padLeft(2, '0');
+        final prefix = isRecipeMode ? 'Áudio de receita' : 'Áudio gravado';
         return secs > 0
-            ? 'Áudio gravado ($m:$s) preservado'
-            : 'Áudio gravado preservado';
+            ? '$prefix ($m:$s) preservado'
+            : '$prefix preservado';
       case PendingAiInputKind.dishPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
         return kb > 0
@@ -420,7 +493,9 @@ class PendingAiInput {
             ? 'Foto do rótulo ($kb KB) preservada'
             : 'Foto do rótulo preservada';
       case PendingAiInputKind.text:
-        return 'Descrição preservada para reenvio';
+        return isRecipeMode
+            ? 'Descrição de receita preservada para reenvio'
+            : 'Descrição preservada para reenvio';
     }
   }
 }

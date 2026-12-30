@@ -378,6 +378,61 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
     return candidate;
   }
 
+  /// Persists a materialized recipe [FoodItem] into `custom_foods` and, when
+  /// [logPortionGrams] (`> 0`) and [mealType] are supplied, logs **exactly 1**
+  /// proportional [MealLogEntry] referencing the recipe's `foodId`.
+  ///
+  /// When [logPortionGrams] is `null` ("Só salvar receita" or editing an
+  /// existing recipe), creates ZERO rows in `meal_logs` and never touches
+  /// historical logs.
+  Future<FoodItem> saveMaterializedRecipe({
+    required FoodItem recipe,
+    double? logPortionGrams,
+    MealType? mealType,
+    DateTime? targetDate,
+  }) async {
+    final now = DateTime.now().toUtc();
+    final stampedRecipe = recipe.copyWith(
+      source: FoodSource.custom,
+      updatedAt: now,
+      clearDeletedAt: true,
+    );
+    await ref.read(foodRepositoryProvider).saveFood(stampedRecipe);
+
+    if (logPortionGrams != null &&
+        logPortionGrams.isFinite &&
+        logPortionGrams > 0 &&
+        mealType != null) {
+      final DateTime date = targetDate ?? ref.read(selectedDateProvider);
+      final isoDate = AppDateUtils.toIsoDate(date);
+      final yieldLabel = stampedRecipe.recipeYieldG != null
+          ? 'Receita (rend. ${stampedRecipe.recipeYieldG!.round()}g)'
+          : 'Receita';
+      final entry = MealLogEntry(
+        id: _uuid.v4(),
+        date: isoDate,
+        mealType: mealType,
+        foodId: stampedRecipe.id,
+        foodName: stampedRecipe.name,
+        grams: logPortionGrams,
+        kcalPer100g: stampedRecipe.kcalPer100g,
+        proteinPer100g: stampedRecipe.proteinPer100g,
+        carbsPer100g: stampedRecipe.carbsPer100g,
+        fatPer100g: stampedRecipe.fatPer100g,
+        fiberPer100g: stampedRecipe.fiberPer100g,
+        source: 'recipe',
+        notes: yieldLabel,
+        createdAt: now,
+        updatedAt: now,
+      );
+      await ref.read(mealLogRepositoryProvider).saveEntries([entry]);
+      await reload();
+    }
+
+    unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
+    return stampedRecipe;
+  }
+
   Future<void> updateEntry(MealLogEntry entry) async {
     await ref.read(mealLogRepositoryProvider).updateEntry(entry);
     await reload();
