@@ -226,8 +226,43 @@ class TextNormalizer {
         .trim();
   }
 
+  /// Sanitizes an AI-generated lookup query by stripping long explanatory
+  /// parenthetical notes (e.g. "(produto industrializado)") and collapsing
+  /// whitespace without discarding meaningful food or brand tokens.
+  static String sanitizeLookupQuery(String raw) {
+    var cleaned = raw.trim();
+    if (cleaned.isEmpty) return '';
+
+    // Remove parenthetical annotations when meaningful text remains outside them.
+    final withoutParens = cleaned
+        .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (withoutParens.isNotEmpty) {
+      cleaned = withoutParens;
+    } else {
+      cleaned = cleaned
+          .replaceAll('(', ' ')
+          .replaceAll(')', ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+    }
+
+    // Strip redundant leading generic commercial wrappers (e.g., "produto ", "alimento ")
+    cleaned = cleaned.replaceFirst(
+      RegExp(
+        r'^(?:produto|alimento)\s+(?:industrializado|comercial)\s+(?:de\s+|da\s+|do\s+)?',
+        caseSensitive: false,
+      ),
+      '',
+    );
+
+    return cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
   /// Conservative pt-BR singular stemmer for food search tokens
-  /// (e.g., `ovos -> ovo`, `paes -> pao`, `feijoes -> feijao`, `jabuticabas -> jabuticaba`).
+  /// (e.g., `ovos -> ovo`, `paes -> pao`, `feijoes -> feijao`, `bombons -> bombom`,
+  /// `pasteis -> pastel`, `jabuticabas -> jabuticaba`).
   static String stemToken(String token) {
     if (token.length < 4 || _singularEndingInS.contains(token)) {
       return token;
@@ -240,6 +275,15 @@ class TextNormalizer {
     }
     if (token.endsWith('ais') && token.length >= 6) {
       return '${token.substring(0, token.length - 3)}al';
+    }
+    if (token.endsWith('eis') && token.length >= 6) {
+      return '${token.substring(0, token.length - 3)}el';
+    }
+    if (token.endsWith('ois') && token.length >= 6) {
+      return '${token.substring(0, token.length - 3)}ol';
+    }
+    if (token.endsWith('ns') && token.length >= 5) {
+      return '${token.substring(0, token.length - 2)}m';
     }
     if (token.endsWith('res') && token.length >= 6) {
       return token.substring(0, token.length - 2);

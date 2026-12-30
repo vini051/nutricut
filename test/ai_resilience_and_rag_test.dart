@@ -117,9 +117,18 @@ class _CountingNutritionLookupService extends NutritionLookupService {
   Future<NutritionBatchLookupResult> lookupBatchDetailed(
     List<String> queries, {
     String? model,
+    bool isBrandedProduct = false,
+    String? brand,
+    List<NutritionLookupQuery>? structuredQueries,
   }) {
     batchCallCount++;
-    return super.lookupBatchDetailed(queries, model: model);
+    return super.lookupBatchDetailed(
+      queries,
+      model: model,
+      isBrandedProduct: isBrandedProduct,
+      brand: brand,
+      structuredQueries: structuredQueries,
+    );
   }
 }
 
@@ -1542,4 +1551,469 @@ void main() {
       },
     );
   });
+
+  group(
+    'Patch Cirúrgico — Deterministic Branded Escalation (OFF -> WEB_SEARCH) & Cascade Tracing',
+    () {
+      test(
+        'branded query (is_branded_product=true) with strong generic TACO match and no CUSTOM brand match NEVER stops at TACO and mandatorily escalates OFF failure/timeout/rejection -> WEB_SEARCH',
+        () async {
+          final appDb = await createInMemoryDb();
+          addTearDown(appDb.close);
+          final foodRepo = FoodRepositoryImpl(appDb);
+
+          // Save an unbranded generic CUSTOM item to verify it does NOT suppress
+          // external brand lookup when a distinct commercial brand is requested.
+          await foodRepo.saveFood(
+            FoodItem(
+              id: 'custom_generic_yogurt',
+              name: 'Iogurte natural caseiro',
+              category: 'Meus Alimentos',
+              source: FoodSource.custom,
+              kcalPer100g: 60,
+              proteinPer100g: 4,
+              carbsPer100g: 5,
+              fatPer100g: 2.5,
+              defaultServingG: 170,
+              updatedAt: DateTime.utc(2026, 12, 29),
+            ),
+          );
+
+          var offCalls = 0;
+          var webCalls = 0;
+          final offModes = <String>['timeout', 'http_503', 'rejected'];
+          var offIndex = 0;
+
+          final offClient = MockClient((request) async {
+            offCalls++;
+            final mode = offModes[offIndex++ % offModes.length];
+            if (mode == 'timeout') {
+              await Future<void>.delayed(const Duration(milliseconds: 160));
+              return http.Response('{"products":[]}', 200);
+            }
+            if (mode == 'http_503') {
+              return http.Response('Service Unavailable', 503);
+            }
+            // mode == 'rejected': brand-only category collision
+            return http.Response(
+              jsonEncode({
+                'products': [
+                  {
+                    'code': '7890000111222',
+                    'product_name_pt': 'Queijo Minas MarcaAlpha',
+                    'brands': 'MarcaAlpha',
+                    'categories_tags': ['en:cheeses'],
+                    'nutriments': {
+                      'energy-kcal_100g': 264.0,
+                      'proteins_100g': 17.4,
+                      'carbohydrates_100g': 3.2,
+                      'fat_100g': 20.2,
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final webClient = MockClient((request) async {
+            webCalls++;
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text':
+                              '```json\n{"found": true, "name": "Iogurte Natural MarcaAlpha", "source_reference": "marcaalpha.com.br", "kcal_per_100g": 74.0, "protein_per_100g": 5.5, "carbs_per_100g": 6.2, "fat_per_100g": 3.0, "fiber_per_100g": 0.0, "default_serving_g": 170}\n```',
+                        },
+                      ],
+                    },
+                    'groundingMetadata': {
+                      'webSearchQueries': [
+                        'iogurte natural marcaalpha tabela nutricional',
+                      ],
+                      'groundingChunks': [
+                        {
+                          'web': {
+                            'uri': 'https://www.marcaalpha.com.br/iogurte',
+                            'title': 'marcaalpha.com.br',
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final lookup = NutritionLookupService(
+            foodRepo: foodRepo,
+            openFoodFacts: OpenFoodFactsService(client: offClient),
+            webSearch: GeminiWebNutritionSearchService(
+              secureStorage: _FakeSecureStorage(),
+              client: webClient,
+              delayFn: (_) async {},
+            ),
+            openFoodFactsTimeout: const Duration(milliseconds: 50),
+          );
+
+          // Run all 3 OFF failure modes (timeout, HTTP 503, category rejection)
+          // for "iogurte natural" (which HAS a strong generic TACO match!).
+          for (var i = 0; i < 3; i++) {
+            final res = await lookup.lookupSingle(
+              'iogurte natural (industrializado)',
+              isBrandedProduct: true,
+              brand: 'MarcaAlpha',
+              model: 'gemini-3.5-flash-lite',
+            );
+
+            expect(
+              res.candidates.first.source,
+              NutritionDataSource.webSearch,
+              reason: 'Run #$i must escalate to WEB_SEARCH ahead of generic TACO',
+            );
+            expect(res.candidates.first.name, 'Iogurte Natural MarcaAlpha');
+            expect(res.cascadeTrace, contains('local_taco_generic_nonblocking'));
+            expect(res.cascadeTrace, contains('web_search_ok(marcaalpha.com.br)'));
+          }
+
+          expect(offCalls, 3);
+          expect(webCalls, 3);
+        },
+      );
+
+      test(
+        'calibrated OFF category filter rejects real category divergence while accepting plural/singular, accents, and English category tags',
+        () {
+          // Real category divergences -> MUST remain strictly rejected
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'maionese tradicional marcaX',
+              productName: 'Mostarda Tradicional MarcaX',
+              brands: 'MarcaX',
+              queryBrand: 'MarcaX',
+              categoriesTags: const ['en:condiments', 'en:mustards'],
+            ),
+            isFalse,
+          );
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'biscoito recheado marcaX',
+              productName: 'Sorvete Cremoso MarcaX',
+              brands: 'MarcaX',
+              queryBrand: 'MarcaX',
+              categoriesTags: const ['en:ice-creams'],
+            ),
+            isFalse,
+          );
+
+          // Plural/singular + accents + English OFF categories_tags -> MUST be accepted
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'biscoitos recheados marcaX',
+              productName: 'Biscoito Recheado MarcaX Chocolate',
+              brands: 'MarcaX',
+              queryBrand: 'MarcaX',
+              categoriesTags: const ['en:biscuits'],
+            ),
+            isTrue,
+          );
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'bombons de chocolate marcaX',
+              productName: 'Bombom Chocolate Ao Leite MarcaX',
+              brands: 'MarcaX',
+              queryBrand: 'MarcaX',
+              categoriesTags: const ['en:chocolates'],
+            ),
+            isTrue,
+          );
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'pães de forma marcaX',
+              productName: 'Pao de Forma Integral MarcaX',
+              brands: 'MarcaX',
+              queryBrand: 'MarcaX',
+              categoriesTags: const ['en:breads'],
+            ),
+            isTrue,
+          );
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'barra proteica marcaY',
+              productName: 'MarcaY Protein Bar',
+              brands: 'MarcaY',
+              queryBrand: 'MarcaY',
+              categoriesTags: const ['en:protein-bars'],
+            ),
+            isTrue,
+          );
+        },
+      );
+
+      test(
+        'GeminiWebNutritionSearchService handles multi-part grounded JSON with units/supports, logs FIFO cascade traces without secret leaks, and records ungrounded fallback to ai_estimate',
+        () async {
+          final appDb = await createInMemoryDb();
+          addTearDown(appDb.close);
+          final foodRepo = FoodRepositoryImpl(appDb);
+          final debugStore = GeminiDebugLogStore();
+
+          final offClient = MockClient((_) async {
+            return http.Response(
+              jsonEncode({
+                'products': [
+                  {
+                    'code': '9990001',
+                    'product_name_pt': 'Mostarda Amarela MarcaZ',
+                    'brands': 'MarcaZ',
+                    'categories_tags': ['en:mustards'],
+                    'nutriments': {
+                      'energy-kcal_100g': 66.0,
+                      'proteins_100g': 4.0,
+                      'carbohydrates_100g': 6.0,
+                      'fat_100g': 3.0,
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          var webRequestIndex = 0;
+          final webClient = MockClient((request) async {
+            webRequestIndex++;
+            if (webRequestIndex == 1) {
+              // Grounded via webSearchQueries + groundingSupports, multi-part text
+              // with trailing citation part + string numbers with units!
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'content': {
+                        'role': 'model',
+                        'parts': [
+                          {
+                            'text':
+                                '```json\n{"found": "true", "name": "Maionese Especial MarcaZ", "source_reference": "marcaz.com.br", "kcal_per_100g": "310 kcal", "protein_per_100g": "1,1 g", "carbs_per_100g": "4,5 g", "fat_per_100g": "32,0 g", "fiber_per_100g": "0 g", "default_serving_g": "12g",}\n```',
+                          },
+                          {
+                            'text': 'Referência oficial consultada na web.',
+                          },
+                        ],
+                      },
+                      'groundingMetadata': {
+                        'webSearchQueries': [
+                          'maionese especial marcaz tabela nutricional',
+                        ],
+                        'groundingSupports': [
+                          {
+                            'segment': {'text': '310 kcal por 100g'},
+                            'groundingChunkIndices': [0],
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+
+            // Second web call: silently de-grounded -> MUST fall back to ai_estimate!
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text':
+                              '```json\n{"found": true, "name": "Produto Sem Grounding", "kcal_per_100g": 200, "protein_per_100g": 5, "carbs_per_100g": 25, "fat_per_100g": 8}\n```',
+                        },
+                      ],
+                    },
+                    'groundingMetadata': <String, dynamic>{},
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final lookup = NutritionLookupService(
+            foodRepo: foodRepo,
+            openFoodFacts: OpenFoodFactsService(client: offClient),
+            webSearch: GeminiWebNutritionSearchService(
+              secureStorage: _FakeSecureStorage(),
+              client: webClient,
+              delayFn: (_) async {},
+            ),
+          );
+
+          final rawThoughtSig = List.filled(32, 'THOUGHTBRAND').join();
+          Map<String, dynamic>? capturedToolParams;
+          var geminiTurn = 0;
+
+          final geminiMock = MockClient((request) async {
+            geminiTurn++;
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (geminiTurn == 1) {
+              final tools = body['tools'] as List<dynamic>;
+              final fnDecls = (tools.first as Map)['functionDeclarations'] as List;
+              capturedToolParams = ((fnDecls.first as Map)['parameters']
+                  as Map<String, dynamic>)['properties'] as Map<String, dynamic>;
+
+              // Turn 1: Gemini issues two parallel branded tool calls
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'content': {
+                        'role': 'model',
+                        'parts': [
+                          {
+                            'functionCall': {
+                              'id': 'fc_brand_ok',
+                              'name': 'lookup_nutrition_data',
+                              'args': {
+                                'queries': ['maionese especial marcaz'],
+                                'is_branded_product': true,
+                                'brand': 'MarcaZ',
+                              },
+                            },
+                            'thoughtSignature': rawThoughtSig,
+                          },
+                          {
+                            'functionCall': {
+                              'id': 'fc_brand_miss',
+                              'name': 'lookup_nutrition_data',
+                              'args': {
+                                'queries': ['biscoito exotico semgrounding'],
+                                'is_branded_product': true,
+                                'brand': 'SemGrounding',
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+
+            // Turn 2: Gemini finalizes using WEB_SEARCH for item 1 and AI_ESTIMATE for item 2
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text': jsonEncode({
+                            'verbatim_transcript':
+                                'Maionese especial MarcaZ e biscoito exótico SemGrounding',
+                            'is_food_related': true,
+                            'suggested_meal_type': 'snack',
+                            'items': [
+                              {
+                                'name': 'Maionese Especial MarcaZ',
+                                'lookup_query': 'maionese especial marcaz',
+                                'estimated_grams': 15,
+                                'source': 'WEB_SEARCH',
+                                'kcal_per_100g': 310.0,
+                                'protein_per_100g': 1.1,
+                                'carbs_per_100g': 4.5,
+                                'fat_per_100g': 32.0,
+                                'fiber_per_100g': 0.0,
+                              },
+                              {
+                                'name': 'Biscoito Exótico SemGrounding',
+                                'lookup_query': 'biscoito exotico semgrounding',
+                                'estimated_grams': 30,
+                                'source': 'AI_ESTIMATE',
+                                'kcal_per_100g': 440.0,
+                                'protein_per_100g': 6.0,
+                                'carbs_per_100g': 68.0,
+                                'fat_per_100g': 16.0,
+                                'fiber_per_100g': 2.0,
+                              },
+                            ],
+                          }),
+                          'thoughtSignature': rawThoughtSig,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final service = GeminiService(
+            secureStorage: _FakeSecureStorage(),
+            nutritionLookup: lookup,
+            client: geminiMock,
+            debugLogStore: debugStore,
+            delayFn: (_) async {},
+          );
+
+          final parsed = await service.parseTextMealFallback(
+            description: '15g maionese especial MarcaZ e 30g biscoito SemGrounding',
+            model: 'gemini-3.5-flash-lite',
+          );
+
+          // Tool contract declares optional is_branded_product & brand
+          expect(capturedToolParams, isNotNull);
+          expect(capturedToolParams!.containsKey('is_branded_product'), isTrue);
+          expect(capturedToolParams!.containsKey('brand'), isTrue);
+
+          // Item 1 verified via WEB_SEARCH, Item 2 fell back to AI_ESTIMATE
+          expect(parsed.items[0].nutritionSource, NutritionDataSource.webSearch);
+          expect(parsed.items[1].nutritionSource, NutritionDataSource.aiEstimate);
+
+          // FIFO debug log contains exact cascade stage trace and leaks ZERO secrets
+          expect(debugStore.length, 1);
+          final logEntry = debugStore.entries.first;
+          expect(logEntry.cascadeTraces.length, 2);
+          expect(
+            logEntry.cascadeTraces[0],
+            allOf(
+              contains('local_custom_miss'),
+              contains('off_rejected(category_mismatch)'),
+              contains('web_search_ok'),
+            ),
+          );
+          expect(
+            logEntry.cascadeTraces[1],
+            allOf(
+              contains('web_search_miss(no_grounding)'),
+              contains('ai_estimate'),
+            ),
+          );
+
+          final allLoggedText = [
+            logEntry.requestPayloadJson,
+            logEntry.rawResponseBody ?? '',
+            ...logEntry.cascadeTraces,
+            ...logEntry.toolTraces.map((t) => '${t.argumentsJson}${t.responseJson}'),
+          ].join('\n');
+          expect(allLoggedText, isNot(contains(_FakeSecureStorage.testGeminiKey)));
+          expect(allLoggedText, isNot(contains(_FakeSecureStorage.testGithubPat)));
+          expect(allLoggedText, isNot(contains(rawThoughtSig)));
+        },
+      );
+    },
+  );
 }

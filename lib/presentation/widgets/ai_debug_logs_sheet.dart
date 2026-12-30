@@ -288,6 +288,13 @@ class _DebugLogTile extends StatelessWidget {
           ),
         ),
         children: [
+          if (entry.cascadeTraces.isNotEmpty) ...[
+            _CodeBlock(
+              title: 'Rastro da Cascata Nutricional (${entry.cascadeTraces.length})',
+              content: entry.cascadeTraces.join('\n'),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (entry.toolTraces.isNotEmpty) ...[
             ...entry.toolTraces.asMap().entries.map((e) {
               final idx = e.key + 1;

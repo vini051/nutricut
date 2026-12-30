@@ -29,6 +29,7 @@ class GeminiDebugLogEntry {
   final String endpoint;
   final String? verbatimTranscript;
   final List<GeminiToolCallTrace> toolTraces;
+  final List<String> cascadeTraces;
   final String requestPayloadJson;
   final int? statusCode;
   final String? rawResponseBody;
@@ -44,6 +45,7 @@ class GeminiDebugLogEntry {
     required this.endpoint,
     this.verbatimTranscript,
     this.toolTraces = const [],
+    this.cascadeTraces = const [],
     required this.requestPayloadJson,
     this.statusCode,
     this.rawResponseBody,

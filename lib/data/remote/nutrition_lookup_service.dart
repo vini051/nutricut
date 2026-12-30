@@ -70,19 +70,41 @@ class NutritionLookupCandidate {
       };
 }
 
+/// Structured query input for [NutritionLookupService] supporting explicit
+/// commercial brand hints emitted by Gemini's `lookup_nutrition_data` tool.
+class NutritionLookupQuery {
+  final String query;
+  final bool isBrandedProduct;
+  final String? brand;
+
+  const NutritionLookupQuery({
+    required this.query,
+    this.isBrandedProduct = false,
+    this.brand,
+  });
+}
+
 class NutritionQueryResult {
   final String query;
+  final bool isBrandedProduct;
+  final String? brand;
   final List<NutritionLookupCandidate> candidates;
   final List<NutritionLookupCandidate> localCandidates;
+  final String cascadeTrace;
 
   const NutritionQueryResult({
     required this.query,
+    this.isBrandedProduct = false,
+    this.brand,
     required this.candidates,
     this.localCandidates = const [],
+    this.cascadeTrace = '',
   });
 
   Map<String, dynamic> toToolJson() => {
         'query': query,
+        if (isBrandedProduct) 'is_branded_product': true,
+        if (brand != null && brand!.isNotEmpty) 'brand': brand,
         'candidates': candidates.map((c) => c.toToolJson()).toList(),
       };
 }
@@ -95,6 +117,11 @@ class NutritionBatchLookupResult {
     required this.toolPayload,
     required this.queryResults,
   });
+
+  List<String> get cascadeTraces => queryResults
+      .map((r) => r.cascadeTrace)
+      .where((t) => t.isNotEmpty)
+      .toList(growable: false);
 }
 
 /// Unified Local Retrieval + Hardened External Cascade engine backing Gemini's
@@ -105,13 +132,14 @@ class NutritionBatchLookupResult {
 ///   lexical relevance scoring (`match_score`), returning BOTH pools in a single
 ///   payload without blind `CUSTOM > TACO` short-circuiting so the LLM selects
 ///   the candidate semantically most faithful to the user's speech/photo.
-///   Local candidates are retained in memory for instant 1-tap swapping in
-///   `ReviewItemsSheet`.
-/// - **Stage 2 (`OPEN_FOOD_FACTS` Brasil, timeout <= 3s):** consulted ONLY when
-///   no local candidate achieves sufficient adherence or a branded/packaged item
-///   is absent locally; every payload passes `OffNutritionValidator` (Atwater).
+///   When `is_branded_product == true` and no strong brand match exists in
+///   `CUSTOM`, generic `TACO` matches NEVER short-circuit the external cascade.
+/// - **Stage 2 (`OPEN_FOOD_FACTS` Brasil, timeout <= 3s):** consulted whenever
+///   local retrieval misses OR a branded/packaged product is absent from `CUSTOM`;
+///   every payload passes `OffNutritionValidator` (Atwater + category adherence).
 /// - **Stage 3 (`WEB_SEARCH`):** isolated Google Search Grounding verified by
-///   `groundingMetadata`, triggered ONLY when Stages 1 & 2 miss.
+///   `groundingMetadata`, mandatorily escalated whenever Stage 2 misses, times
+///   out, fails HTTP, or is rejected for a branded/unmatched query.
 /// - **Stage 4 (`AI_ESTIMATE`):** last explicit fallback when Stages 1–3 miss.
 class NutritionLookupService {
   static const int maxCustomCandidates = 3;
@@ -129,24 +157,50 @@ class NutritionLookupService {
     required this._openFoodFacts,
     this._webSearch,
     this._openFoodFactsTimeout = OpenFoodFactsService.defaultTextSearchTimeout,
-    this._webSearchTimeout = const Duration(seconds: 8),
+    this._webSearchTimeout = const Duration(seconds: 10),
   });
 
   Future<NutritionBatchLookupResult> lookupBatchDetailed(
     List<String> rawQueries, {
     String? model,
+    bool isBrandedProduct = false,
+    String? brand,
+    List<NutritionLookupQuery>? structuredQueries,
   }) async {
-    final cleanQueries = <String>[];
+    final normalizedRequests = <NutritionLookupQuery>[];
     final seen = <String>{};
-    for (final q in rawQueries) {
-      final trimmed = q.trim();
-      final norm = TextNormalizer.normalize(trimmed);
-      if (norm.isNotEmpty && seen.add(norm)) {
-        cleanQueries.add(trimmed);
+
+    final sourceItems = structuredQueries ??
+        rawQueries
+            .map(
+              (q) => NutritionLookupQuery(
+                query: q,
+                isBrandedProduct: isBrandedProduct,
+                brand: brand,
+              ),
+            )
+            .toList();
+
+    for (final item in sourceItems) {
+      final sanitized = TextNormalizer.sanitizeLookupQuery(item.query);
+      final cleanBrand = item.brand?.trim();
+      final norm = TextNormalizer.normalize(sanitized);
+      final dedupeKey =
+          '$norm|${item.isBrandedProduct}|${TextNormalizer.normalize(cleanBrand ?? '')}';
+      if (norm.isNotEmpty && seen.add(dedupeKey)) {
+        normalizedRequests.add(
+          NutritionLookupQuery(
+            query: sanitized,
+            isBrandedProduct: item.isBrandedProduct,
+            brand: (cleanBrand != null && cleanBrand.isNotEmpty)
+                ? cleanBrand
+                : null,
+          ),
+        );
       }
     }
 
-    if (cleanQueries.isEmpty) {
+    if (normalizedRequests.isEmpty) {
       return const NutritionBatchLookupResult(
         toolPayload: {'results': <Map<String, dynamic>>[]},
         queryResults: [],
@@ -154,12 +208,19 @@ class NutritionLookupService {
     }
 
     final results = await Future.wait(
-      cleanQueries.map((q) => lookupSingle(q, model: model)),
+      normalizedRequests.map(
+        (req) => lookupSingle(
+          req.query,
+          model: model,
+          isBrandedProduct: req.isBrandedProduct,
+          brand: req.brand,
+        ),
+      ),
     );
 
     final payload = {
       'selection_strategy':
-          'Compare CUSTOM and TACO candidates semantically by match_score and user intent (exact CUSTOM for user items, exact TACO for generic foods). When the query names a commercial brand/packaged product absent from CUSTOM, prefer matching OPEN_FOOD_FACTS or WEB_SEARCH candidates over a partial generic TACO fallback; never attach source=TACO to a commercial brand name absent from TACO.',
+          'Compare CUSTOM and TACO candidates semantically by match_score and user intent (exact CUSTOM for user items, exact TACO for generic foods). When is_branded_product=true or a commercial brand/packaged product is absent from CUSTOM, prioritize matching OPEN_FOOD_FACTS or WEB_SEARCH candidates over generic TACO fallbacks; never attach source=TACO to a commercial brand name absent from TACO.',
       'results': results.map((r) => r.toToolJson()).toList(),
     };
 
@@ -172,26 +233,53 @@ class NutritionLookupService {
   Future<Map<String, dynamic>> lookupBatch(
     List<String> rawQueries, {
     String? model,
+    bool isBrandedProduct = false,
+    String? brand,
+    List<NutritionLookupQuery>? structuredQueries,
   }) async {
-    final detailed = await lookupBatchDetailed(rawQueries, model: model);
+    final detailed = await lookupBatchDetailed(
+      rawQueries,
+      model: model,
+      isBrandedProduct: isBrandedProduct,
+      brand: brand,
+      structuredQueries: structuredQueries,
+    );
     return detailed.toolPayload;
   }
 
   Future<NutritionQueryResult> lookupSingle(
     String query, {
     String? model,
+    bool isBrandedProduct = false,
+    String? brand,
   }) async {
-    final profile = TextNormalizer.extractSearchTokens(query);
+    final cleanQuery = TextNormalizer.sanitizeLookupQuery(query);
+    final cleanBrand = brand?.trim();
+    final hasExplicitBrandText = cleanBrand != null && cleanBrand.isNotEmpty;
+    final explicitBrandFlag = isBrandedProduct || hasExplicitBrandText;
+
+    // Combine query + explicit brand when the brand is not already in the query
+    final normQuery = TextNormalizer.normalize(cleanQuery);
+    final normBrand = TextNormalizer.normalize(cleanBrand ?? '');
+    final effectiveQuery = (hasExplicitBrandText &&
+            normBrand.isNotEmpty &&
+            !normQuery.contains(normBrand))
+        ? '$cleanQuery $cleanBrand'
+        : cleanQuery;
+
+    final queryProfile = TextNormalizer.extractSearchTokens(cleanQuery);
+    final effectiveProfile = TextNormalizer.extractSearchTokens(effectiveQuery);
+    final traceSteps = <String>[];
 
     // Stage 1: Simultaneous unified local retrieval (CUSTOM up to 3 + TACO up to 5)
     final localPools = await Future.wait([
       _foodRepo.searchFoodsScored(
-        query,
+        effectiveQuery,
         limit: maxCustomCandidates,
         filter: FoodSourceFilter.custom,
       ),
       _foodRepo.searchFoodsScored(
-        query,
+        cleanQuery,
         limit: maxTacoCandidates,
         filter: FoodSourceFilter.taco,
       ),
@@ -223,32 +311,73 @@ class NutritionLookupService {
         )
         .toList();
 
-    final hasStrongCustomMatch = _hasStrongLocalMatch(
-      profile: profile,
-      scoredLocal: customScored,
-    );
+    final hasStrongCustomMatch = explicitBrandFlag
+        ? _hasStrongCustomBrandMatch(
+            effectiveProfile: effectiveProfile,
+            scoredCustom: customScored,
+            brand: cleanBrand,
+          )
+        : _hasStrongLocalMatch(
+            profile: effectiveProfile,
+            scoredLocal: customScored,
+          );
     final hasStrongTacoMatch = _hasStrongLocalMatch(
-      profile: profile,
+      profile: queryProfile,
       scoredLocal: tacoScored,
     );
-    final hasStrongLocalMatch = hasStrongCustomMatch || hasStrongTacoMatch;
+
+    if (hasStrongCustomMatch) {
+      traceSteps.add(
+        'local_custom_hit(${customScored.first.matchScore.toStringAsFixed(2)})',
+      );
+    } else if (explicitBrandFlag && customScored.isNotEmpty) {
+      traceSteps.add('local_custom_brand_miss');
+    } else {
+      traceSteps.add('local_custom_miss');
+    }
+
     final needsExternalBrandLookup = !hasStrongCustomMatch &&
-        _needsExternalBrandCascade(
-          query: query,
-          profile: profile,
-          tacoScored: tacoScored,
-          hasStrongTacoMatch: hasStrongTacoMatch,
+        (explicitBrandFlag ||
+            _needsExternalBrandCascade(
+              query: effectiveQuery,
+              profile: effectiveProfile,
+              tacoScored: tacoScored,
+              hasStrongTacoMatch: hasStrongTacoMatch,
+            ));
+
+    if (hasStrongTacoMatch) {
+      if (needsExternalBrandLookup) {
+        traceSteps.add(
+          'local_taco_generic_nonblocking(${tacoScored.first.matchScore.toStringAsFixed(2)})',
         );
+      } else {
+        traceSteps.add(
+          'local_taco_hit(${tacoScored.first.matchScore.toStringAsFixed(2)})',
+        );
+      }
+    } else if (tacoScored.isNotEmpty) {
+      traceSteps.add(
+        'local_taco_partial(${tacoScored.first.matchScore.toStringAsFixed(2)})',
+      );
+    } else {
+      traceSteps.add('local_taco_miss');
+    }
+
+    // Non-blocking TACO rule: when a commercial brand is flagged and CUSTOM has
+    // no strong brand match, ALWAYS run the external cascade (OFF -> WEB_SEARCH).
+    final shouldRunExternalCascade = !hasStrongCustomMatch &&
+        (needsExternalBrandLookup || !hasStrongTacoMatch);
 
     // Stage 2: Open Food Facts Brasil (<= 3s timeout + Atwater + category filter)
     final offCandidates = <NutritionLookupCandidate>[];
-    if (!hasStrongLocalMatch || needsExternalBrandLookup) {
-      final offItems = await _openFoodFacts.searchProductsBrazil(
-        query,
+    if (shouldRunExternalCascade) {
+      final offResult = await _openFoodFacts.searchProductsBrazilDetailed(
+        effectiveQuery,
+        brand: cleanBrand,
         pageSize: 3,
         timeout: _openFoodFactsTimeout,
       );
-      for (final item in offItems.take(3)) {
+      for (final item in offResult.items.take(3)) {
         offCandidates.add(
           _toCandidate(
             item,
@@ -257,41 +386,71 @@ class NutritionLookupService {
           ),
         );
       }
+
+      if (offCandidates.isNotEmpty) {
+        traceSteps.add('off_ok(n=${offCandidates.length})');
+      } else if (offResult.status == 'rejected') {
+        traceSteps.add(
+          'off_rejected(${offResult.rejectionReason ?? 'rejected'})',
+        );
+      } else if (offResult.status == 'timeout') {
+        traceSteps.add('off_timeout');
+      } else if (offResult.status == 'http_error') {
+        traceSteps.add(
+          'off_http_error(${offResult.rejectionReason ?? 'http'})',
+        );
+      } else if (offResult.status == 'network_error') {
+        traceSteps.add('off_network_error');
+      } else {
+        traceSteps.add('off_empty');
+      }
     }
 
     // Stage 3: Mandatory escalation to Verified Web Search Grounding when
     // Stages 1 & 2 failed to deliver a reliable match OR when a branded/packaged
-    // product absent from CUSTOM failed OFF (empty, timeout, Atwater, or category mismatch).
+    // product absent from CUSTOM failed OFF (empty, timeout, HTTP, Atwater, or category mismatch).
     final webCandidates = <NutritionLookupCandidate>[];
     final webSearch = _webSearch;
-    if (webSearch != null &&
-        offCandidates.isEmpty &&
-        (!hasStrongLocalMatch || needsExternalBrandLookup)) {
-      final grounded = await webSearch.searchNutrition(
-        query,
-        model: model,
-        timeout: _webSearchTimeout,
-      );
-      for (final hit in grounded.take(2)) {
-        webCandidates.add(
-          NutritionLookupCandidate(
-            id: hit.id,
-            name: hit.name,
-            brand: hit.brand,
-            barcode: hit.barcode,
-            source: hit.source,
-            matchScore: needsExternalBrandLookup
-                ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
-                : hit.matchScore,
-            kcalPer100g: hit.kcalPer100g,
-            proteinPer100g: hit.proteinPer100g,
-            carbsPer100g: hit.carbsPer100g,
-            fatPer100g: hit.fatPer100g,
-            fiberPer100g: hit.fiberPer100g,
-            defaultServingG: hit.defaultServingG,
-            defaultServingLabel: hit.defaultServingLabel,
-          ),
+    if (shouldRunExternalCascade && offCandidates.isEmpty) {
+      if (webSearch != null) {
+        final webResult = await webSearch.searchNutritionDetailed(
+          effectiveQuery,
+          model: model,
+          timeout: _webSearchTimeout,
         );
+        for (final hit in webResult.candidates.take(2)) {
+          webCandidates.add(
+            NutritionLookupCandidate(
+              id: hit.id,
+              name: hit.name,
+              brand: hit.brand,
+              barcode: hit.barcode,
+              source: hit.source,
+              matchScore: needsExternalBrandLookup
+                  ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
+                  : hit.matchScore,
+              kcalPer100g: hit.kcalPer100g,
+              proteinPer100g: hit.proteinPer100g,
+              carbsPer100g: hit.carbsPer100g,
+              fatPer100g: hit.fatPer100g,
+              fiberPer100g: hit.fiberPer100g,
+              defaultServingG: hit.defaultServingG,
+              defaultServingLabel: hit.defaultServingLabel,
+            ),
+          );
+        }
+        if (webCandidates.isNotEmpty) {
+          final src = webResult.primarySource ?? webCandidates.first.brand ?? 'web';
+          traceSteps.add('web_search_ok($src)');
+        } else {
+          traceSteps.add(
+            'web_search_miss(${webResult.reason ?? webResult.status})',
+          );
+          traceSteps.add('ai_estimate');
+        }
+      } else {
+        traceSteps.add('web_search_unavailable');
+        traceSteps.add('ai_estimate');
       }
     }
 
@@ -310,11 +469,53 @@ class NutritionLookupService {
             ...webCandidates,
           ];
 
+    final brandLabel = explicitBrandFlag
+        ? (hasExplicitBrandText ? ' [branded:$cleanBrand]' : ' [branded]')
+        : '';
+    final cascadeTrace = '$cleanQuery$brandLabel: ${traceSteps.join(' -> ')}';
+
     return NutritionQueryResult(
-      query: query,
+      query: cleanQuery,
+      isBrandedProduct: explicitBrandFlag,
+      brand: hasExplicitBrandText ? cleanBrand : null,
       localCandidates: localCandidates,
       candidates: combinedCandidates,
+      cascadeTrace: cascadeTrace,
     );
+  }
+
+  /// Checks whether a `CUSTOM` candidate strongly covers a branded product query,
+  /// including explicit brand tokens when provided, so generic unbranded user
+  /// items never falsely suppress OFF -> WEB_SEARCH escalation.
+  bool _hasStrongCustomBrandMatch({
+    required SearchTokenProfile effectiveProfile,
+    required List<ScoredFoodItem> scoredCustom,
+    String? brand,
+  }) {
+    if (!_hasStrongLocalMatch(
+      profile: effectiveProfile,
+      scoredLocal: scoredCustom,
+    )) {
+      return false;
+    }
+    final cleanBrand = brand?.trim();
+    if (cleanBrand == null || cleanBrand.isEmpty) {
+      return true;
+    }
+    final top = scoredCustom.first.item;
+    final itemNorm = top.normalizedSearchIndex;
+    final itemWords = TextNormalizer.tokenizeStemmedWords(itemNorm);
+    final brandTokens = TextNormalizer.tokenizeStemmedWords(
+      TextNormalizer.normalize(cleanBrand),
+    ).where((w) => w.length >= 2 && !TextNormalizer.pureStopwords.contains(w));
+
+    if (brandTokens.isEmpty) return true;
+    for (final bt in brandTokens) {
+      final matched = itemWords.contains(bt) ||
+          (bt.length >= 4 && itemWords.any((w) => w.startsWith(bt)));
+      if (!matched) return false;
+    }
+    return true;
   }
 
   /// Checks whether at least one local candidate (`CUSTOM` or `TACO`) reaches
