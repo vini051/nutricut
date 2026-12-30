@@ -10,7 +10,6 @@ import 'package:nutricut/data/local/secure_storage_service.dart';
 import 'package:nutricut/data/remote/github_sync_service.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
-import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
 import 'package:nutricut/data/repositories/settings_repository_impl.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
@@ -230,7 +229,6 @@ void main() {
 
         final foodRepo = FoodRepositoryImpl(appDb);
         final logRepo = MealLogRepositoryImpl(appDb);
-        final savedMealRepo = SavedMealRepositoryImpl(appDb);
         final settingsRepo = SettingsRepositoryImpl(appDb);
 
         // Configure repo settings
@@ -416,7 +414,6 @@ void main() {
           secureStorage: _SyncTestSecureStorage(),
           mealLogRepo: logRepo,
           foodRepo: foodRepo,
-          savedMealRepo: savedMealRepo,
           settingsRepo: settingsRepo,
           client: mockGithub,
         );
@@ -475,7 +472,6 @@ void main() {
 
         final foodRepo = FoodRepositoryImpl(appDb);
         final logRepo = MealLogRepositoryImpl(appDb);
-        final savedMealRepo = SavedMealRepositoryImpl(appDb);
         final settingsRepo = SettingsRepositoryImpl(appDb);
 
         final t0 = DateTime.utc(2026, 12, 28, 10, 0);
@@ -570,7 +566,6 @@ void main() {
           secureStorage: _SyncTestSecureStorage(),
           mealLogRepo: logRepo,
           foodRepo: foodRepo,
-          savedMealRepo: savedMealRepo,
           settingsRepo: settingsRepo,
           client: mockClient,
           clock: () => DateTime.utc(2026, 12, 28, 12, 0),
@@ -646,7 +641,6 @@ void main() {
 
         final foodRepo = FoodRepositoryImpl(appDb);
         final logRepo = MealLogRepositoryImpl(appDb);
-        final savedMealRepo = SavedMealRepositoryImpl(appDb);
         final settingsRepo = SettingsRepositoryImpl(appDb);
 
         final nowUtc = DateTime.utc(2026, 12, 29, 12, 0);
@@ -815,7 +809,6 @@ void main() {
           secureStorage: _SyncTestSecureStorage(),
           mealLogRepo: logRepo,
           foodRepo: foodRepo,
-          savedMealRepo: savedMealRepo,
           settingsRepo: settingsRepo,
           client: mockClient,
           clock: () => nowUtc,

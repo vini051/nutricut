@@ -3,10 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
-import 'package:nutricut/domain/repositories/saved_meal_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/search/manual_search_screen.dart';
 
@@ -47,12 +45,24 @@ class _InMemorySortFoodRepo implements FoodRepository {
     FoodSourceFilter filter = FoodSourceFilter.all,
   }) async {
     final filtered = _foods.where((f) {
-      if (filter == FoodSourceFilter.taco) return f.source == FoodSource.taco;
-      if (filter == FoodSourceFilter.custom) return f.source != FoodSource.taco;
-      return true;
+      switch (filter) {
+        case FoodSourceFilter.all:
+          return true;
+        case FoodSourceFilter.taco:
+          return f.source == FoodSource.taco;
+        case FoodSourceFilter.custom:
+          return f.source != FoodSource.taco;
+        case FoodSourceFilter.customSimple:
+          return f.source != FoodSource.taco && !f.isRecipe;
+        case FoodSourceFilter.recipes:
+          return f.source != FoodSource.taco && f.isRecipe;
+      }
     }).toList();
 
-    if (query.trim().isEmpty && filter == FoodSourceFilter.custom) {
+    final isNewestFirst = filter == FoodSourceFilter.custom ||
+        filter == FoodSourceFilter.customSimple ||
+        filter == FoodSourceFilter.recipes;
+    if (query.trim().isEmpty && isNewestFirst) {
       filtered.sort(
         (a, b) => b.updatedAt.toUtc().compareTo(a.updatedAt.toUtc()),
       );
@@ -98,27 +108,6 @@ class _InMemorySortFoodRepo implements FoodRepository {
 
   @override
   Future<void> upsertMany(List<FoodItem> items) async {}
-}
-
-class _InMemorySavedMealRepo implements SavedMealRepository {
-  @override
-  Future<List<SavedMeal>> getSavedMeals({bool includeDeleted = false}) async =>
-      const [];
-
-  @override
-  Future<void> hardDeleteByIds(List<String> ids) async {}
-
-  @override
-  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {}
-
-  @override
-  Future<void> saveSavedMeal(SavedMeal meal) async {}
-
-  @override
-  Future<void> softDeleteSavedMeal(String id) async {}
-
-  @override
-  Future<void> upsertManyFromSync(List<SavedMeal> meals) async {}
 }
 
 class _NoOpSyncController extends SyncController {
@@ -177,7 +166,6 @@ void main() {
         ProviderScope(
           overrides: [
             foodRepositoryProvider.overrideWithValue(fakeFoodRepo),
-            savedMealRepositoryProvider.overrideWithValue(_InMemorySavedMealRepo()),
             syncControllerProvider.overrideWith(_NoOpSyncController.new),
           ],
           child: MaterialApp(

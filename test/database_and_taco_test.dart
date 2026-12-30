@@ -7,11 +7,9 @@ import 'package:nutricut/core/utils/text_normalizer.dart';
 import 'package:nutricut/data/local/app_database.dart';
 import 'package:nutricut/data/repositories/food_repository_impl.dart';
 import 'package:nutricut/data/repositories/meal_log_repository_impl.dart';
-import 'package:nutricut/data/repositories/saved_meal_repository_impl.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 
 void main() {
@@ -196,7 +194,6 @@ void main() {
 
     final foodRepo = FoodRepositoryImpl(appDb);
     final logRepo = MealLogRepositoryImpl(appDb);
-    final savedMealRepo = SavedMealRepositoryImpl(appDb);
     final now = DateTime.utc(2026, 12, 28, 13, 0);
 
     // Save a custom food -> marks data/custom_foods.json dirty
@@ -238,28 +235,6 @@ void main() {
     final dayLogs = await logRepo.getLogsForDate('2026-12-28');
     expect(dayLogs.length, 1);
     expect(dayLogs.first.protein, closeTo(16.0, 0.01));
-
-    // Save favorite meal
-    await savedMealRepo.saveSavedMeal(
-      SavedMeal(
-        id: 'fav-1',
-        name: 'Lanche Proteico',
-        defaultMealType: MealType.snack,
-        items: [
-          SavedMealItem(
-            foodId: custom.id,
-            foodName: custom.name,
-            grams: 160,
-            kcalPer100g: 60,
-            proteinPer100g: 10,
-            carbsPer100g: 4,
-            fatPer100g: 0.4,
-          ),
-        ],
-        updatedAt: now,
-      ),
-    );
-    expect((await savedMealRepo.getSavedMeals()).length, 1);
 
     final dirtyPaths = await appDb.getDirtyPaths();
     expect(dirtyPaths, contains(AppConstants.githubCustomFoodsPath));
@@ -444,14 +419,13 @@ void main() {
     );
 
     test(
-      'deleting unsynced records (synced_at == null) physically removes rows from SQLite with zero tombstones across foods, meal_logs, and saved_meals',
+      'deleting unsynced records (synced_at == null) physically removes rows from SQLite with zero tombstones across foods and meal_logs',
       () async {
         final appDb = await createInMemoryDb();
         addTearDown(appDb.close);
 
         final foodRepo = FoodRepositoryImpl(appDb);
         final logRepo = MealLogRepositoryImpl(appDb);
-        final savedMealRepo = SavedMealRepositoryImpl(appDb);
         final now = DateTime.utc(2026, 12, 29, 12, 0);
 
         await foodRepo.saveFood(
@@ -482,19 +456,9 @@ void main() {
             updatedAt: now,
           ),
         ]);
-        await savedMealRepo.saveSavedMeal(
-          SavedMeal(
-            id: 'unsynced_fav_1',
-            name: 'Combo Temporário',
-            defaultMealType: MealType.snack,
-            items: const [],
-            updatedAt: now,
-          ),
-        );
 
         await foodRepo.softDeleteFood('unsynced_food_1');
         await logRepo.softDeleteEntry('unsynced_log_1');
-        await savedMealRepo.softDeleteSavedMeal('unsynced_fav_1');
 
         // Zero rows left even when includeDeleted: true!
         expect(await foodRepo.getCustomFoods(includeDeleted: true), isEmpty);
@@ -502,24 +466,20 @@ void main() {
           await logRepo.getLogsForMonth('2026-12', includeDeleted: true),
           isEmpty,
         );
-        expect(
-          await savedMealRepo.getSavedMeals(includeDeleted: true),
-          isEmpty,
-        );
       },
     );
 
     test(
-      'SQLite v3->v4 migration stamps non-null synced_at on pre-existing rows (anti-resurrection) while new rows start with synced_at == null',
+      'SQLite v3->v6 migration stamps non-null synced_at on pre-existing rows (anti-resurrection), drops saved_meals, and new rows start with synced_at == null',
       () async {
         final tempDir =
-            await Directory.systemTemp.createTemp('nutricut_v3_to_v4_mig_');
+            await Directory.systemTemp.createTemp('nutricut_v3_to_v6_mig_');
         addTearDown(() async {
           if (await tempDir.exists()) await tempDir.delete(recursive: true);
         });
         final dbPath = p.join(tempDir.path, 'legacy_v3.db');
 
-        // Build realistic v3 DB without `synced_at` column
+        // Build realistic v3 DB without `synced_at` column and with legacy `saved_meals`
         final v3Db = await openDatabase(
           dbPath,
           version: 3,
@@ -598,7 +558,7 @@ void main() {
         );
         await v3Db.close();
 
-        // Upgrade in-place to AppDatabase v4
+        // Upgrade in-place to AppDatabase v6
         final appDb = AppDatabase(
           overrideDbPath: dbPath,
           tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
@@ -607,7 +567,13 @@ void main() {
 
         final foodRepo = FoodRepositoryImpl(appDb);
         final logRepo = MealLogRepositoryImpl(appDb);
-        final savedMealRepo = SavedMealRepositoryImpl(appDb);
+
+        // 0. Legacy saved_meals table MUST be dropped by v6 migration
+        final rawDb = await appDb.database;
+        final legacyTables = await rawDb.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saved_meals'",
+        );
+        expect(legacyTables, isEmpty);
 
         // 1. Pre-existing records MUST have non-null synced_at matching updated_at
         final preFood = await foodRepo.findById('pre_v4_custom');
@@ -616,9 +582,6 @@ void main() {
 
         final preLog = (await logRepo.getLogsForDate('2026-12-20')).single;
         expect(preLog.syncedAt, DateTime.utc(2026, 12, 20, 9, 0));
-
-        final preFav = (await savedMealRepo.getSavedMeals()).single;
-        expect(preFav.syncedAt, DateTime.utc(2026, 12, 20, 9, 0));
 
         // Deleting a migrated pre-v4 food MUST emit a tombstone (never hard-delete!)
         await foodRepo.softDeleteFood('pre_v4_custom');

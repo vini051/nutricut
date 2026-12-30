@@ -26,12 +26,10 @@ import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/domain/entities/recipe_ingredient.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/entities/sync_status.dart';
 import 'package:nutricut/domain/entities/user_settings.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/domain/repositories/meal_log_repository.dart';
-import 'package:nutricut/domain/repositories/saved_meal_repository.dart';
 import 'package:nutricut/domain/services/recipe_nutrition_calculator.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/screens/home/home_screen.dart';
@@ -158,17 +156,26 @@ class _InMemoryFoodRepo implements FoodRepository {
     final q = query.trim().toLowerCase();
     final filtered = foods.where((f) {
       if (f.isDeleted) return false;
-      if (filter == FoodSourceFilter.taco && f.source != FoodSource.taco) {
-        return false;
-      }
-      if (filter == FoodSourceFilter.custom && f.source == FoodSource.taco) {
-        return false;
+      switch (filter) {
+        case FoodSourceFilter.all:
+          break;
+        case FoodSourceFilter.taco:
+          if (f.source != FoodSource.taco) return false;
+        case FoodSourceFilter.custom:
+          if (f.source == FoodSource.taco) return false;
+        case FoodSourceFilter.customSimple:
+          if (f.source == FoodSource.taco || f.isRecipe) return false;
+        case FoodSourceFilter.recipes:
+          if (f.source == FoodSource.taco || !f.isRecipe) return false;
       }
       if (q.isNotEmpty && !f.name.toLowerCase().contains(q)) return false;
       return true;
     }).toList();
 
-    if (q.isEmpty && filter == FoodSourceFilter.custom) {
+    final isNewestFirst = filter == FoodSourceFilter.custom ||
+        filter == FoodSourceFilter.customSimple ||
+        filter == FoodSourceFilter.recipes;
+    if (q.isEmpty && isNewestFirst) {
       filtered.sort(
         (a, b) => b.updatedAt.toUtc().compareTo(a.updatedAt.toUtc()),
       );
@@ -243,27 +250,6 @@ class _InMemoryMealLogRepo implements MealLogRepository {
   Future<void> upsertManyFromSync(List<MealLogEntry> incoming) async {
     await saveEntries(incoming);
   }
-}
-
-class _InMemorySavedMealRepo implements SavedMealRepository {
-  @override
-  Future<List<SavedMeal>> getSavedMeals({bool includeDeleted = false}) async =>
-      const [];
-
-  @override
-  Future<void> hardDeleteByIds(List<String> ids) async {}
-
-  @override
-  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {}
-
-  @override
-  Future<void> saveSavedMeal(SavedMeal meal) async {}
-
-  @override
-  Future<void> softDeleteSavedMeal(String id) async {}
-
-  @override
-  Future<void> upsertManyFromSync(List<SavedMeal> meals) async {}
 }
 
 class _StubRecipeGeminiService extends GeminiService {
@@ -1027,7 +1013,6 @@ void main() {
             settingsRepositoryProvider.overrideWithValue(_InMemorySettingsRepo()),
             foodRepositoryProvider.overrideWithValue(fakeFoodRepo),
             mealLogRepositoryProvider.overrideWithValue(_InMemoryMealLogRepo()),
-            savedMealRepositoryProvider.overrideWithValue(_InMemorySavedMealRepo()),
             syncControllerProvider.overrideWith(_NoOpSyncController.new),
             geminiServiceProvider.overrideWithValue(stubGemini),
           ],
@@ -1273,6 +1258,16 @@ void main() {
         await tester.pumpAndSettle();
 
         final groupBtn = find.byKey(const Key('review_group_as_recipe_button'));
+        final listScrollable = find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(Scrollable),
+        ).first;
+        await tester.scrollUntilVisible(
+          groupBtn,
+          200,
+          scrollable: listScrollable,
+        );
+        await tester.pumpAndSettle();
         expect(groupBtn, findsOneWidget);
         await tester.tap(groupBtn);
         await tester.pumpAndSettle();
@@ -1443,7 +1438,6 @@ void main() {
             overrides: [
               foodRepositoryProvider.overrideWithValue(fakeFoodRepo),
               mealLogRepositoryProvider.overrideWithValue(_InMemoryMealLogRepo()),
-              savedMealRepositoryProvider.overrideWithValue(_InMemorySavedMealRepo()),
               syncControllerProvider.overrideWith(_NoOpSyncController.new),
             ],
             child: MaterialApp(
@@ -1454,20 +1448,18 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Switch to "Meus" filter
-        await tester.tap(find.byKey(const Key('search_filter_custom')));
+        // Switch to "Receitas" filter -> recipe renders with Receita badge & compact yield
+        await tester.tap(find.byKey(const Key('search_filter_recipes')));
         await tester.pumpAndSettle();
 
-        // Recipe appears at top (index 0) above older custom food, with Receita badge & yield
-        final yRecipe = tester.getTopLeft(find.text('Caldo Proteico Recente')).dy;
-        final yOld = tester.getTopLeft(find.text('Alimento Antigo')).dy;
-        expect(yRecipe, lessThan(yOld));
+        expect(find.text('Caldo Proteico Recente'), findsOneWidget);
+        expect(find.text('Alimento Antigo'), findsNothing);
         expect(
           find.byKey(const Key('food_tile_recipe_badge_custom_recipe_top')),
           findsOneWidget,
         );
         expect(find.text('Receita'), findsOneWidget);
-        expect(find.textContaining('Rendimento: 1200g'), findsOneWidget);
+        expect(find.textContaining('1200g (porção 300g)'), findsOneWidget);
 
         // Open ⋮ -> Editar on the recipe -> MUST open RecipeEditorSheet, NEVER NutritionLabelEditorSheet
         await tester.tap(
