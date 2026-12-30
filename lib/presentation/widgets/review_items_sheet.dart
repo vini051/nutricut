@@ -10,12 +10,56 @@ import 'package:nutricut/presentation/providers/app_providers.dart';
 
 typedef LocalFoodSearchFn = Future<List<FoodItem>> Function(String query);
 
+/// Opens the shared local food picker (`Alternativas da busca` + live SQLite
+/// search across `TACO` & `Personalizados`), optionally excluding [excludedFoodIds]
+/// (used by `RecipeEditorSheet` to prevent self-referencing an edited recipe).
+Future<NutritionAlternative?> showLocalFoodPickerSheet(
+  BuildContext context, {
+  DraftMealItem? currentItem,
+  required LocalFoodSearchFn searchLocalFoods,
+  Set<String> excludedFoodIds = const {},
+}) {
+  return showModalBottomSheet<NutritionAlternative>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => _FoodSwapBottomSheet(
+      currentItem: currentItem,
+      searchLocalFoods: searchLocalFoods,
+      excludedFoodIds: excludedFoodIds,
+    ),
+  );
+}
+
+/// Opens the shared compact per-100g macro editor sheet for a [DraftMealItem].
+Future<DraftMealItem?> showDraftMacrosEditorSheet(
+  BuildContext context, {
+  required DraftMealItem item,
+}) {
+  return showModalBottomSheet<DraftMealItem>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => _EditDraftMacrosSheet(item: item),
+  );
+}
+
+/// Shared discrete origin badge (`Base Pessoal`, `TACO`, `OpenFoodFacts`,
+/// `Pesquisa Web`, `Estimativa IA`).
+Widget buildNutritionSourceBadge(
+  NutritionDataSource source, {
+  bool includeKey = false,
+}) {
+  return _NutritionSourceBadge(source: source, includeKey: includeKey);
+}
+
 class ReviewConfirmResult {
   final List<DraftMealItem> items;
   final MealType mealType;
   final bool saveCustomFoods;
   final bool deleteRequested;
   final bool saveToCatalogOnly;
+  final bool groupAsRecipeRequested;
 
   const ReviewConfirmResult({
     required this.items,
@@ -23,6 +67,7 @@ class ReviewConfirmResult {
     required this.saveCustomFoods,
     this.deleteRequested = false,
     this.saveToCatalogOnly = false,
+    this.groupAsRecipeRequested = false,
   });
 }
 
@@ -770,46 +815,116 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     ),
                     const SizedBox(height: 8),
                     if (!widget.isEditingExisting &&
-                        catalogItemsToSave.isNotEmpty) ...[
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton.icon(
-                          key: const Key('review_save_catalog_only_button'),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: AppTheme.emerald,
-                            side: BorderSide(
-                              color: AppTheme.emerald.withValues(alpha: 0.55),
-                            ),
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            visualDensity: VisualDensity.compact,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                          ),
-                          onPressed: _isSubmitting
-                              ? null
-                              : () async {
-                                  setState(() => _isSubmitting = true);
-                                  await AppHaptics.confirm();
-                                  if (!context.mounted) return;
-                                  Navigator.of(context).pop(
-                                    ReviewConfirmResult(
-                                      items: catalogItemsToSave,
-                                      mealType: _selectedMealType,
-                                      saveCustomFoods: true,
-                                      saveToCatalogOnly: true,
+                        (catalogItemsToSave.isNotEmpty ||
+                            activeItems.length >= 2)) ...[
+                      Row(
+                        children: [
+                          if (catalogItemsToSave.isNotEmpty)
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                key: const Key(
+                                  'review_save_catalog_only_button',
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: AppTheme.emerald,
+                                  side: BorderSide(
+                                    color: AppTheme.emerald.withValues(
+                                      alpha: 0.55,
                                     ),
-                                  );
-                                },
-                          icon: const Icon(
-                            Icons.bookmark_add_outlined,
-                            size: 17,
-                          ),
-                          label: Text(
-                            'Só salvar na base (${catalogItemsToSave.length})',
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                        ),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 8,
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: _isSubmitting
+                                    ? null
+                                    : () async {
+                                        setState(() => _isSubmitting = true);
+                                        await AppHaptics.confirm();
+                                        if (!context.mounted) return;
+                                        Navigator.of(context).pop(
+                                          ReviewConfirmResult(
+                                            items: catalogItemsToSave,
+                                            mealType: _selectedMealType,
+                                            saveCustomFoods: true,
+                                            saveToCatalogOnly: true,
+                                          ),
+                                        );
+                                      },
+                                icon: const Icon(
+                                  Icons.bookmark_add_outlined,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  'Só salvar na base (${catalogItemsToSave.length})',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (catalogItemsToSave.isNotEmpty &&
+                              activeItems.length >= 2)
+                            const SizedBox(width: 8),
+                          if (activeItems.length >= 2)
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                key: const Key(
+                                  'review_group_as_recipe_button',
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: AppTheme.violetFiber,
+                                  side: BorderSide(
+                                    color: AppTheme.violetFiber.withValues(
+                                      alpha: 0.55,
+                                    ),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 8,
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: _isSubmitting
+                                    ? null
+                                    : () async {
+                                        setState(() => _isSubmitting = true);
+                                        await AppHaptics.selection();
+                                        if (!context.mounted) return;
+                                        Navigator.of(context).pop(
+                                          ReviewConfirmResult(
+                                            items: activeItems,
+                                            mealType: _selectedMealType,
+                                            saveCustomFoods: false,
+                                            groupAsRecipeRequested: true,
+                                          ),
+                                        );
+                                      },
+                                icon: const Icon(
+                                  Icons.menu_book_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text(
+                                  'Agrupar como Receita',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                       const SizedBox(height: 6),
                     ],
@@ -1298,10 +1413,12 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
 class _FoodSwapBottomSheet extends StatefulWidget {
   final DraftMealItem? currentItem;
   final LocalFoodSearchFn? searchLocalFoods;
+  final Set<String> excludedFoodIds;
 
   const _FoodSwapBottomSheet({
     required this.currentItem,
     this.searchLocalFoods,
+    this.excludedFoodIds = const {},
   });
 
   @override
@@ -1344,9 +1461,14 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
     if (mounted) setState(() => _searching = true);
     try {
       final results = await searchFn(query);
+      final filtered = widget.excludedFoodIds.isEmpty
+          ? results
+          : results
+              .where((f) => !widget.excludedFoodIds.contains(f.id))
+              .toList();
       if (mounted) {
         setState(() {
-          _searchResults = results;
+          _searchResults = filtered;
           _searching = false;
         });
       }
@@ -1368,7 +1490,13 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
     final scheme = Theme.of(context).colorScheme;
     final current = widget.currentItem;
     final isSwapMode = current != null;
-    final alternatives = current?.alternatives ?? const <NutritionAlternative>[];
+    final rawAlternatives =
+        current?.alternatives ?? const <NutritionAlternative>[];
+    final alternatives = widget.excludedFoodIds.isEmpty
+        ? rawAlternatives
+        : rawAlternatives
+            .where((a) => !widget.excludedFoodIds.contains(a.id))
+            .toList();
 
     return DraggableScrollableSheet(
       expand: false,

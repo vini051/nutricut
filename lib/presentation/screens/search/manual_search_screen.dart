@@ -15,6 +15,7 @@ import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
+import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 
 /// Manual Search & Favorites screen:
@@ -133,10 +134,49 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   MealType get _effectiveMealType =>
       widget.defaultMealType ?? AppDateUtils.suggestMealTypeForTime();
 
+  Future<void> _persistRecipeEditorResult(RecipeEditorResult res) async {
+    await ref.read(dailyLogsProvider.notifier).saveMaterializedRecipe(
+          recipe: res.recipe,
+          logPortionGrams: res.shouldLogPortion ? res.logPortionGrams : null,
+          mealType: res.shouldLogPortion ? res.mealType : null,
+        );
+    await _runSearch(_query);
+    if (!mounted) return;
+    if (res.shouldLogPortion) {
+      AppSnackBar.show(
+        context,
+        '${res.recipe.name} salva e registrada em ${res.mealType!.label}!',
+      );
+      Navigator.of(context).pop();
+    } else if (res.isEditingExisting) {
+      AppSnackBar.show(context, '"${res.recipe.name}" atualizada!');
+    } else {
+      AppSnackBar.show(context, 'Receita salva em Meus Alimentos');
+    }
+  }
+
   Future<void> _handleReviewConfirmResult(
     ReviewConfirmResult confirmed, {
     required String loggedSuccessMessage,
   }) async {
+    if (confirmed.groupAsRecipeRequested) {
+      final rawSum = confirmed.items.fold<double>(
+        0.0,
+        (sum, i) => sum + (i.grams.isFinite && i.grams > 0 ? i.grams : 0.0),
+      );
+      final res = await RecipeEditorSheet.show(
+        context,
+        initialIngredients: confirmed.items,
+        initialYieldG: rawSum > 0 ? rawSum : null,
+        initialPortionG: rawSum > 0 ? rawSum : 200.0,
+        initialMealType: confirmed.mealType,
+      );
+      if (res != null && mounted) {
+        await _persistRecipeEditorResult(res);
+      }
+      return;
+    }
+
     if (confirmed.saveToCatalogOnly) {
       final savedCount = await ref
           .read(dailyLogsProvider.notifier)
@@ -176,7 +216,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       context,
       items: [draft],
       mealType: _effectiveMealType,
-      headerBadgeText: food.source.label,
+      headerBadgeText: food.isRecipe ? 'Receita' : food.source.label,
     );
     if (confirmed != null && mounted) {
       await _handleReviewConfirmResult(
@@ -279,6 +319,107 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   }
 
   Future<void> _createCustomFood() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: scheme.outline,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Adicionar à Base Pessoal',
+                  style: TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w800,
+                    color: scheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Cadastre um alimento individual ou crie uma receita com rendimento real.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ListTile(
+                  key: const Key('new_menu_food_option'),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0x2238BDF8),
+                    child: Icon(
+                      Icons.local_offer_outlined,
+                      color: AppTheme.skyCarbs,
+                    ),
+                  ),
+                  title: const Text(
+                    'Alimento / Rótulo',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Digitar macros por 100g, ler rótulo com IA ou escanear código',
+                  ),
+                  onTap: () => Navigator.of(ctx).pop('food'),
+                ),
+                const SizedBox(height: 4),
+                ListTile(
+                  key: const Key('new_menu_recipe_option'),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0x22A78BFA),
+                    child: Icon(
+                      Icons.soup_kitchen_outlined,
+                      color: AppTheme.violetFiber,
+                    ),
+                  ),
+                  title: const Text(
+                    'Nova Receita',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Ditar por áudio ou montar ingredientes com peso final pronto',
+                  ),
+                  onTap: () => Navigator.of(ctx).pop('recipe'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (choice == null || !mounted) return;
+
+    if (choice == 'recipe') {
+      final res = await RecipeEditorSheet.show(
+        context,
+        initialMealType: _effectiveMealType,
+      );
+      if (res == null || !mounted) return;
+      await _persistRecipeEditorResult(res);
+      return;
+    }
+
     final res = await NutritionLabelEditorSheet.show(context);
     if (res == null || !mounted) return;
 
@@ -294,6 +435,16 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   }
 
   Future<void> _editCustomFood(FoodItem food) async {
+    if (food.isRecipe) {
+      final res = await RecipeEditorSheet.show(
+        context,
+        existingRecipe: food,
+      );
+      if (res == null || !mounted) return;
+      await _persistRecipeEditorResult(res);
+      return;
+    }
+
     final res = await NutritionLabelEditorSheet.show(
       context,
       existingFood: food,
@@ -805,6 +956,18 @@ class _FoodSearchTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isCustom = food.source != FoodSource.taco;
+    final isRecipe = food.isRecipe;
+    final badgeLabel = isRecipe
+        ? 'Receita'
+        : (isCustom ? 'Personalizado' : food.source.label);
+    final badgeBg = isRecipe
+        ? AppTheme.violetFiber.withValues(alpha: 0.16)
+        : (isCustom
+            ? AppTheme.skyCarbs.withValues(alpha: 0.14)
+            : scheme.surfaceContainerHigh);
+    final badgeFg = isRecipe
+        ? AppTheme.violetFiber
+        : (isCustom ? AppTheme.skyCarbs : scheme.onSurfaceVariant);
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -834,24 +997,23 @@ class _FoodSearchTile extends StatelessWidget {
                         ),
                         const SizedBox(width: 6),
                         Container(
+                          key: isRecipe
+                              ? Key('food_tile_recipe_badge_${food.id}')
+                              : null,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 6,
                             vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: isCustom
-                                ? AppTheme.skyCarbs.withValues(alpha: 0.14)
-                                : scheme.surfaceContainerHigh,
+                            color: badgeBg,
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            isCustom ? 'Personalizado' : food.source.label,
+                            badgeLabel,
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w700,
-                              color: isCustom
-                                  ? AppTheme.skyCarbs
-                                  : scheme.onSurfaceVariant,
+                              color: badgeFg,
                             ),
                           ),
                         ),
@@ -888,7 +1050,18 @@ class _FoodSearchTile extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (food.defaultServingLabel != null &&
+                    if (isRecipe && food.recipeYieldG != null)
+                      Text(
+                        'Rendimento: ${food.recipeYieldG!.round()}g • Porção: ${food.defaultServingG.round()}g',
+                        style: AppTheme.tabular(
+                          TextStyle(
+                            fontSize: 11,
+                            color: AppTheme.violetFiber.withValues(alpha: 0.88),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    else if (food.defaultServingLabel != null &&
                         food.defaultServingLabel!.isNotEmpty)
                       Text(
                         food.defaultServingLabel!,

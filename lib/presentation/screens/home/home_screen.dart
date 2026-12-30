@@ -27,6 +27,7 @@ import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
 import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
 import 'package:nutricut/presentation/widgets/meal_section_card.dart';
 import 'package:nutricut/presentation/widgets/multimodal_bottom_bar.dart';
+import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 import 'package:nutricut/presentation/widgets/sync_status_badge.dart';
 
@@ -98,13 +99,124 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       final audio = await AudioRecordingSheet.show(context);
       if (audio == null || !mounted) return;
 
-      await _submitAudioToGemini(
-        bytes: audio.bytes,
-        mimeType: audio.mimeType,
-        duration: audio.duration,
-      );
+      if (audio.targetMode == PendingAiTargetMode.recipe) {
+        await _submitAudioRecipeToGemini(
+          bytes: audio.bytes,
+          mimeType: audio.mimeType,
+          duration: audio.duration,
+        );
+      } else {
+        await _submitAudioToGemini(
+          bytes: audio.bytes,
+          mimeType: audio.mimeType,
+          duration: audio.duration,
+        );
+      }
     } finally {
       _setInFlight(false);
+    }
+  }
+
+  Future<void> _handleRecipeEditorResult(RecipeEditorResult res) async {
+    await ref.read(dailyLogsProvider.notifier).saveMaterializedRecipe(
+          recipe: res.recipe,
+          logPortionGrams: res.shouldLogPortion ? res.logPortionGrams : null,
+          mealType: res.shouldLogPortion ? res.mealType : null,
+        );
+    if (!mounted) return;
+    if (res.shouldLogPortion) {
+      AppSnackBar.show(
+        context,
+        '${res.recipe.name} salva e registrada em ${res.mealType!.label}!',
+      );
+    } else {
+      AppSnackBar.show(context, 'Receita salva em Meus Alimentos');
+    }
+  }
+
+  Future<void> _openRecipeEditorFromReviewItems(
+    List<DraftMealItem> items, {
+    required MealType mealType,
+  }) async {
+    final rawSum = items.fold<double>(
+      0.0,
+      (sum, i) => sum + (i.grams.isFinite && i.grams > 0 ? i.grams : 0.0),
+    );
+    final res = await RecipeEditorSheet.show(
+      context,
+      initialIngredients: items,
+      initialYieldG: rawSum > 0 ? rawSum : null,
+      initialPortionG: rawSum > 0 ? rawSum : 200.0,
+      initialMealType: mealType,
+    );
+    if (res != null && mounted) {
+      await _handleRecipeEditorResult(res);
+    }
+  }
+
+  Future<void> _submitAudioRecipeToGemini({
+    required Uint8List bytes,
+    required String mimeType,
+    required Duration duration,
+  }) async {
+    final settings = await ref.read(settingsProvider.future);
+    if (!mounted) return;
+
+    unawaited(
+      AiProcessingDialog.show(
+        context,
+        title: 'Analisando sua receita...',
+        subtitle:
+            'Extraindo ingredientes, rendimento e macros via ${settings.geminiModel}',
+      ),
+    );
+
+    try {
+      final parsed = await ref.read(geminiServiceProvider).parseRecipeFromAudio(
+            audioBytes: bytes,
+            mimeType: mimeType,
+            model: settings.geminiModel,
+          );
+      ref.read(pendingAiInputProvider.notifier).clear();
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+
+      final result = await RecipeEditorSheet.show(
+        context,
+        initialAiResult: parsed,
+      );
+      if (result != null && mounted) {
+        await _handleRecipeEditorResult(result);
+      }
+    } catch (e) {
+      final isDomainValidation =
+          e is AppException && e.type == AppErrorType.validation;
+      if (isDomainValidation) {
+        ref.read(pendingAiInputProvider.notifier).clear();
+      } else {
+        ref.read(pendingAiInputProvider.notifier).preserve(
+              PendingAiInput(
+                kind: PendingAiInputKind.audio,
+                targetMode: PendingAiTargetMode.recipe,
+                bytes: bytes,
+                mimeType: mimeType,
+                audioDuration: duration,
+                errorMessage: e is AppException ? e.message : e.toString(),
+                failedAt: DateTime.now(),
+              ),
+            );
+      }
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        if (isDomainValidation) {
+          AppSnackBar.showWarning(
+            context,
+            e.details != null ? '${e.message} ${e.details}' : e.message,
+          );
+        } else {
+          _showErrorSnackBar(e);
+        }
+      }
     }
   }
 
@@ -112,6 +224,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ReviewConfirmResult confirmed, {
     required String loggedSuccessMessage,
   }) async {
+    if (confirmed.groupAsRecipeRequested) {
+      await _openRecipeEditorFromReviewItems(
+        confirmed.items,
+        mealType: confirmed.mealType,
+      );
+      return;
+    }
+
     if (confirmed.saveToCatalogOnly) {
       final savedCount = await ref
           .read(dailyLogsProvider.notifier)
@@ -563,11 +683,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       switch (pending.kind) {
         case PendingAiInputKind.audio:
           if (pending.bytes != null) {
-            await _submitAudioToGemini(
-              bytes: pending.bytes!,
-              mimeType: pending.mimeType ?? 'audio/mp4',
-              duration: pending.audioDuration ?? Duration.zero,
-            );
+            if (pending.isRecipeMode) {
+              await _submitAudioRecipeToGemini(
+                bytes: pending.bytes!,
+                mimeType: pending.mimeType ?? 'audio/mp4',
+                duration: pending.audioDuration ?? Duration.zero,
+              );
+            } else {
+              await _submitAudioToGemini(
+                bytes: pending.bytes!,
+                mimeType: pending.mimeType ?? 'audio/mp4',
+                duration: pending.audioDuration ?? Duration.zero,
+              );
+            }
           }
         case PendingAiInputKind.dishPhoto:
           if (pending.bytes != null) {

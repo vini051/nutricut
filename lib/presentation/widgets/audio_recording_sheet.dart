@@ -7,30 +7,48 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
+import 'package:nutricut/domain/entities/ai_parse_result.dart';
 
 class RecordedAudioPayload {
   final Uint8List bytes;
   final String mimeType;
   final Duration duration;
+  final PendingAiTargetMode targetMode;
 
   const RecordedAudioPayload({
     required this.bytes,
     required this.mimeType,
     required this.duration,
+    this.targetMode = PendingAiTargetMode.meal,
   });
 }
 
 /// Interactive audio recording bottom sheet with real-time microphone waveform,
-/// tabular elapsed timer, haptic cues, and instant send to Gemini.
+/// tabular elapsed timer, haptic cues, optional `Refeição | Receita` mode
+/// selector (defaulting to `Refeição`), and instant send to Gemini.
 class AudioRecordingSheet extends StatefulWidget {
-  const AudioRecordingSheet({super.key});
+  final PendingAiTargetMode initialMode;
+  final bool showModeSelector;
 
-  static Future<RecordedAudioPayload?> show(BuildContext context) {
+  const AudioRecordingSheet({
+    super.key,
+    this.initialMode = PendingAiTargetMode.meal,
+    this.showModeSelector = true,
+  });
+
+  static Future<RecordedAudioPayload?> show(
+    BuildContext context, {
+    PendingAiTargetMode initialMode = PendingAiTargetMode.meal,
+    bool showModeSelector = true,
+  }) {
     return showModalBottomSheet<RecordedAudioPayload>(
       context: context,
       isDismissible: false,
       enableDrag: false,
-      builder: (_) => const AudioRecordingSheet(),
+      builder: (_) => AudioRecordingSheet(
+        initialMode: initialMode,
+        showModeSelector: showModeSelector,
+      ),
     );
   }
 
@@ -43,6 +61,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   StreamSubscription<Amplitude>? _ampSub;
   Timer? _timer;
 
+  late PendingAiTargetMode _mode;
   bool _isRecording = false;
   bool _isFinalizing = false;
   String? _error;
@@ -53,6 +72,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   @override
   void initState() {
     super.initState();
+    _mode = widget.initialMode;
     _startRecording();
   }
 
@@ -184,6 +204,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
             bytes: bytes,
             mimeType: 'audio/mp4',
             duration: _elapsed,
+            targetMode: _mode,
           ),
         );
       }
@@ -218,6 +239,8 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final isRecipe = _mode == PendingAiTargetMode.recipe;
+
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(22, 16, 22, 24),
@@ -232,7 +255,33 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                 borderRadius: BorderRadius.circular(999),
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 14),
+            if (widget.showModeSelector) ...[
+              SegmentedButton<PendingAiTargetMode>(
+                key: const Key('audio_mode_segmented_selector'),
+                segments: const [
+                  ButtonSegment(
+                    value: PendingAiTargetMode.meal,
+                    icon: Icon(Icons.restaurant_rounded, size: 17),
+                    label: Text('Refeição'),
+                  ),
+                  ButtonSegment(
+                    value: PendingAiTargetMode.recipe,
+                    icon: Icon(Icons.menu_book_rounded, size: 17),
+                    label: Text('Receita'),
+                  ),
+                ],
+                selected: {_mode},
+                onSelectionChanged: _isFinalizing
+                    ? null
+                    : (sel) {
+                        AppHaptics.selection();
+                        setState(() => _mode = sel.first);
+                      },
+              ),
+              const SizedBox(height: 16),
+            ] else
+              const SizedBox(height: 4),
             if (_error != null) ...[
               const Icon(Icons.mic_off_rounded, color: AppTheme.coral, size: 42),
               const SizedBox(height: 12),
@@ -253,14 +302,16 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                   Container(
                     width: 10,
                     height: 10,
-                    decoration: const BoxDecoration(
-                      color: AppTheme.coral,
+                    decoration: BoxDecoration(
+                      color: isRecipe ? AppTheme.violetFiber : AppTheme.coral,
                       shape: BoxShape.circle,
                     ),
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    'Ouvindo sua refeição...',
+                    isRecipe
+                        ? 'Ouvindo sua receita...'
+                        : 'Ouvindo sua refeição...',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
@@ -271,7 +322,9 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Ex: "Almocei 150g de frango grelhado, 4 colheres de arroz e 1 concha de feijão"',
+                isRecipe
+                    ? 'Dite o nome da receita, os ingredientes totais da panela e o preparo'
+                    : 'Dite os alimentos e porções consumidas na refeição',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 12.5,
@@ -287,13 +340,15 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: _waveform.map((amp) {
+                    final barColor =
+                        isRecipe ? AppTheme.violetFiber : AppTheme.emerald;
                     return AnimatedContainer(
                       duration: const Duration(milliseconds: 75),
                       width: 5,
                       height: (amp * 60).clamp(8.0, 62.0),
                       margin: const EdgeInsets.symmetric(horizontal: 2.2),
                       decoration: BoxDecoration(
-                        color: AppTheme.emerald.withValues(
+                        color: barColor.withValues(
                           alpha: 0.45 + (amp * 0.55),
                         ),
                         borderRadius: BorderRadius.circular(999),
@@ -343,7 +398,11 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                             )
                           : const Icon(Icons.auto_awesome_rounded),
                       label: Text(
-                        _isFinalizing ? 'Preparando...' : 'Enviar para IA',
+                        _isFinalizing
+                            ? 'Preparando...'
+                            : (isRecipe
+                                ? 'Montar Receita com IA'
+                                : 'Enviar para IA'),
                       ),
                     ),
                   ),
