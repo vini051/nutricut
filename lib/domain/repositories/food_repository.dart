@@ -1,6 +1,6 @@
 import 'package:nutricut/domain/entities/food_item.dart';
 
-enum FoodSourceFilter { all, taco, custom }
+enum FoodSourceFilter { all, taco, custom, customSimple, recipes }
 
 class ScoredFoodItem {
   final FoodItem item;
@@ -42,5 +42,7 @@ abstract class FoodRepository {
   Future<void> saveFood(FoodItem item);
   Future<void> softDeleteFood(String id);
   Future<void> upsertMany(List<FoodItem> items);
+  Future<void> markSynced(List<String> ids, DateTime syncedAt);
+  Future<void> hardDeleteByIds(List<String> ids);
   Future<int> countFoods();
 }

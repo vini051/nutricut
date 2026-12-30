@@ -41,8 +41,26 @@ class FoodRepositoryImpl implements FoodRepository {
         return " AND ${prefix}source = 'taco'";
       case FoodSourceFilter.custom:
         return " AND ${prefix}source != 'taco'";
+      case FoodSourceFilter.customSimple:
+        return " AND ${prefix}source != 'taco' "
+            "AND (${prefix}recipe_ingredients_json IS NULL "
+            "OR ${prefix}recipe_ingredients_json = '' "
+            "OR ${prefix}recipe_ingredients_json = '[]' "
+            "OR ${prefix}recipe_yield_g IS NULL "
+            "OR ${prefix}recipe_yield_g <= 0)";
+      case FoodSourceFilter.recipes:
+        return " AND ${prefix}source != 'taco' "
+            "AND ${prefix}recipe_ingredients_json IS NOT NULL "
+            "AND ${prefix}recipe_ingredients_json != '' "
+            "AND ${prefix}recipe_ingredients_json != '[]' "
+            "AND ${prefix}recipe_yield_g > 0";
     }
   }
+
+  bool _isNewestFirstEmptyFilter(FoodSourceFilter filter) =>
+      filter == FoodSourceFilter.custom ||
+      filter == FoodSourceFilter.customSimple ||
+      filter == FoodSourceFilter.recipes;
 
   @override
   Future<List<FoodItem>> searchFoods(
@@ -91,6 +109,26 @@ class FoodRepositoryImpl implements FoodRepository {
     final filterSql = _sourceFilterClause(filter);
 
     if (profile.normalizedQuery.isEmpty) {
+      if (_isNewestFirstEmptyFilter(filter)) {
+        final rows = await db.rawQuery(
+          '''
+          SELECT * FROM foods
+          WHERE deleted_at IS NULL$filterSql
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?
+          ''',
+          [limit],
+        );
+        return [
+          for (final row in rows)
+            ScoredFoodItem(
+              item: FoodItem.fromDbMap(row),
+              rawScore: 1,
+              matchScore: 1.0,
+            ),
+        ];
+      }
+
       final recent = await getRecentlyLoggedFoods(
         limit: math.min(limit, 12),
         filter: filter,
@@ -131,12 +169,7 @@ class FoodRepositoryImpl implements FoodRepository {
     final candidatesById = <String, FoodItem>{};
 
     // Pass 1: Strict AND across primary food tokens (highest precision).
-    final andClauses = <String>['deleted_at IS NULL'];
-    if (filter == FoodSourceFilter.taco) {
-      andClauses.add("source = 'taco'");
-    } else if (filter == FoodSourceFilter.custom) {
-      andClauses.add("source != 'taco'");
-    }
+    final andClauses = <String>['deleted_at IS NULL$filterSql'];
     final andArgs = <Object?>[];
     for (final token in sqlTokens) {
       andClauses.add('normalized_search LIKE ?');
@@ -199,12 +232,15 @@ class FoodRepositoryImpl implements FoodRepository {
     }
 
     // Pure lexical relevance ordering — NO indiscriminate bias pinning all
-    // CUSTOM entries above better TACO matches.
+    // CUSTOM entries above better TACO matches. Timestamp DESC breaks exact ties.
     scored.sort((a, b) {
       final byScore = b.rawScore.compareTo(a.rawScore);
       if (byScore != 0) return byScore;
       final byMatch = b.matchScore.compareTo(a.matchScore);
       if (byMatch != 0) return byMatch;
+      final byUpdated =
+          b.item.updatedAt.toUtc().compareTo(a.item.updatedAt.toUtc());
+      if (byUpdated != 0) return byUpdated;
       final byLen = a.item.name.length.compareTo(b.item.name.length);
       if (byLen != 0) return byLen;
       return a.item.name.compareTo(b.item.name);
@@ -468,12 +504,56 @@ class FoodRepositoryImpl implements FoodRepository {
   @override
   Future<void> saveFood(FoodItem item) async {
     final db = await _appDb.database;
+    final cleanBarcode = item.barcode?.trim();
+    final hasBarcode = cleanBarcode != null && cleanBarcode.isNotEmpty;
+
+    var effective = hasBarcode
+        ? item.copyWith(barcode: cleanBarcode)
+        : item.copyWith(clearBarcode: true);
+
+    if (effective.isCustomSyncable && hasBarcode) {
+      final byBarcode = await db.query(
+        'foods',
+        where: "barcode = ? AND deleted_at IS NULL AND source != 'taco'",
+        whereArgs: [cleanBarcode],
+        limit: 1,
+      );
+      if (byBarcode.isNotEmpty) {
+        final existing = FoodItem.fromDbMap(byBarcode.first);
+        effective = effective.copyWith(
+          id: existing.id,
+          barcode: cleanBarcode,
+          updatedAt: effective.updatedAt.toUtc(),
+          clearDeletedAt: true,
+          syncedAt: existing.syncedAt ?? effective.syncedAt,
+        );
+      }
+    }
+
+    if (effective.syncedAt == null) {
+      final byId = await db.query(
+        'foods',
+        columns: ['synced_at'],
+        where: 'id = ?',
+        whereArgs: [effective.id],
+        limit: 1,
+      );
+      if (byId.isNotEmpty && byId.first['synced_at'] != null) {
+        final existingSyncedAt = DateTime.tryParse(
+          byId.first['synced_at'] as String,
+        );
+        if (existingSyncedAt != null) {
+          effective = effective.copyWith(syncedAt: existingSyncedAt);
+        }
+      }
+    }
+
     await db.insert(
       'foods',
-      item.toDbMap(),
+      effective.toDbMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
-    if (item.isCustomSyncable) {
+    if (effective.isCustomSyncable) {
       await _appDb.markPathDirty(AppConstants.githubCustomFoodsPath);
     }
   }
@@ -481,6 +561,23 @@ class FoodRepositoryImpl implements FoodRepository {
   @override
   Future<void> softDeleteFood(String id) async {
     final db = await _appDb.database;
+    final existing = await db.query(
+      'foods',
+      columns: ['id', 'synced_at'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (existing.isEmpty) return;
+
+    final syncedAtRaw = existing.first['synced_at'] as String?;
+    final wasSynced = syncedAtRaw != null && syncedAtRaw.trim().isNotEmpty;
+    if (!wasSynced) {
+      // Never synced to GitHub: hard DELETE locally (zero tombstone generated).
+      await db.delete('foods', where: 'id = ?', whereArgs: [id]);
+      return;
+    }
+
     final now = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'foods',
@@ -503,6 +600,38 @@ class FoodRepositoryImpl implements FoodRepository {
           item.toDbMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    final iso = syncedAt.toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.update(
+          'foods',
+          {'synced_at': iso},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> hardDeleteByIds(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete('foods', where: 'id = ?', whereArgs: [id]);
       }
       await batch.commit(noResult: true);
     });

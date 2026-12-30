@@ -88,6 +88,12 @@ class _InMemoryMealLogRepo implements MealLogRepository {
 
   @override
   Future<void> upsertManyFromSync(List<MealLogEntry> entries) async {}
+
+  @override
+  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {}
+
+  @override
+  Future<void> hardDeleteByIds(List<String> ids) async {}
 }
 
 class _NoOpSyncController extends SyncController {
@@ -1460,6 +1466,79 @@ void main() {
 
         // Item 1 claimed TACO with no matching TACO ID/name -> downgraded to AI_ESTIMATE!
         expect(parsed.items[1].nutritionSource, NutritionDataSource.aiEstimate);
+      },
+    );
+
+    test(
+      'Prompt Cirúrgico — notFound(barcode) -> GeminiService.parseNutritionLabelPhoto -> DraftMealItem preserves EAN and catalog eligibility',
+      () async {
+        final appDb = AppDatabase(
+          overrideDbPath: inMemoryDatabasePath,
+          tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+        );
+        addTearDown(appDb.close);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+        final lookup = NutritionLookupService(
+          foodRepo: foodRepo,
+          openFoodFacts: OpenFoodFactsService(
+            client: MockClient((_) async => http.Response('{"products":[]}', 200)),
+          ),
+        );
+
+        final labelMock = MockClient((_) async {
+          return http.Response(
+            jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {
+                        'text': jsonEncode({
+                          'is_nutrition_label': true,
+                          'name': 'Iogurte Natural Proteico',
+                          'brand': 'VerdeCampo',
+                          'category': 'Laticínios',
+                          'kcal_per_100g': 72.0,
+                          'protein_per_100g': 10.5,
+                          'carbs_per_100g': 5.0,
+                          'fat_per_100g': 1.2,
+                          'fiber_per_100g': 0.0,
+                          'serving_g': 170.0,
+                          'serving_label': '1 pote (170g)',
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        });
+
+        final gemini = GeminiService(
+          secureStorage: _FakeSecureStorage(),
+          nutritionLookup: lookup,
+          client: labelMock,
+          delayFn: (_) async {},
+        );
+
+        final ocr = await gemini.parseNutritionLabelPhoto(
+          imageBytes: Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]),
+          model: 'gemini-3.5-flash-lite',
+          barcode: '7894444555566',
+        );
+
+        expect(ocr.barcode, '7894444555566');
+        final draft = ocr.toDraftMealItem(tempId: 'ocr-draft-1');
+        expect(draft.barcode, '7894444555566');
+        expect(draft.name, 'Iogurte Natural Proteico');
+        expect(draft.brand, 'VerdeCampo');
+        expect(draft.grams, 170.0);
+        expect(draft.source, 'label_ocr');
+        expect(draft.isEligibleForCatalogSave, isTrue);
+        expect(draft.saveAsCustomFood, isFalse);
       },
     );
   });

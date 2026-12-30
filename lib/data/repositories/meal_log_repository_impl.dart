@@ -75,7 +75,25 @@ class MealLogRepositoryImpl implements MealLogRepository {
   @override
   Future<void> updateEntry(MealLogEntry entry) async {
     final db = await _appDb.database;
-    final updated = entry.copyWith(updatedAt: DateTime.now().toUtc());
+    DateTime? preservedSyncedAt = entry.syncedAt;
+    if (preservedSyncedAt == null) {
+      final existing = await db.query(
+        'meal_logs',
+        columns: ['synced_at'],
+        where: 'id = ?',
+        whereArgs: [entry.id],
+        limit: 1,
+      );
+      if (existing.isNotEmpty && existing.first['synced_at'] != null) {
+        preservedSyncedAt = DateTime.tryParse(
+          existing.first['synced_at'] as String,
+        );
+      }
+    }
+    final updated = entry.copyWith(
+      updatedAt: DateTime.now().toUtc(),
+      syncedAt: preservedSyncedAt,
+    );
     await db.insert(
       'meal_logs',
       updated.toDbMap(),
@@ -91,12 +109,21 @@ class MealLogRepositoryImpl implements MealLogRepository {
     final db = await _appDb.database;
     final existing = await db.query(
       'meal_logs',
-      columns: ['year_month'],
+      columns: ['year_month', 'synced_at'],
       where: 'id = ?',
       whereArgs: [id],
       limit: 1,
     );
     if (existing.isEmpty) return;
+
+    final syncedAtRaw = existing.first['synced_at'] as String?;
+    final wasSynced = syncedAtRaw != null && syncedAtRaw.trim().isNotEmpty;
+    if (!wasSynced) {
+      // Never synced to GitHub: hard DELETE locally (zero tombstone generated).
+      await db.delete('meal_logs', where: 'id = ?', whereArgs: [id]);
+      return;
+    }
+
     final ym = existing.first['year_month'] as String;
     final now = DateTime.now().toUtc().toIso8601String();
     await db.update(
@@ -120,6 +147,38 @@ class MealLogRepositoryImpl implements MealLogRepository {
           entry.toDbMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> markSynced(List<String> ids, DateTime syncedAt) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    final iso = syncedAt.toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.update(
+          'meal_logs',
+          {'synced_at': iso},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  @override
+  Future<void> hardDeleteByIds(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _appDb.database;
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete('meal_logs', where: 'id = ?', whereArgs: [id]);
       }
       await batch.commit(noResult: true);
     });

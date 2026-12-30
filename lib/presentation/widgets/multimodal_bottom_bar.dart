@@ -4,13 +4,13 @@ import 'package:nutricut/core/utils/haptics.dart';
 
 /// Ergonomic Multimodal Action Dock pinned at the bottom of the Home Dashboard:
 /// - Central prominent Voice Capture CTA (tap OR press-and-hold to record)
-/// - 1-tap shortcuts for Camera (Dish/Label), Barcode Scanner, and Manual Search/Favorites
+/// - 1-tap shortcuts for Camera (Dish/Label), Barcode Scanner, Search, and Recipes
 class MultimodalBottomBar extends StatelessWidget {
   final VoidCallback onVoiceTap;
   final VoidCallback onCameraTap;
   final VoidCallback onBarcodeTap;
   final VoidCallback onSearchTap;
-  final VoidCallback onFavoritesTap;
+  final VoidCallback onRecipesTap;
   final bool enabled;
 
   const MultimodalBottomBar({
@@ -19,7 +19,7 @@ class MultimodalBottomBar extends StatelessWidget {
     required this.onCameraTap,
     required this.onBarcodeTap,
     required this.onSearchTap,
-    required this.onFavoritesTap,
+    required this.onRecipesTap,
     this.enabled = true,
   });
 
@@ -129,11 +129,11 @@ class MultimodalBottomBar extends StatelessWidget {
                   },
                 ),
                 _DockShortcut(
-                  icon: Icons.bookmark_outline_rounded,
-                  label: 'Favoritos',
+                  icon: Icons.menu_book_rounded,
+                  label: 'Receitas',
                   onTap: () {
                     AppHaptics.selection();
-                    onFavoritesTap();
+                    onRecipesTap();
                   },
                 ),
               ],

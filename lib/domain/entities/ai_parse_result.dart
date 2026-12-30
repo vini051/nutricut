@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
+import 'package:nutricut/domain/entities/recipe_ingredient.dart';
 
 double _safeScalePer100g(double per100g, double grams) {
   if (!per100g.isFinite || !grams.isFinite || per100g <= 0 || grams <= 0) {
@@ -137,6 +138,7 @@ class DraftMealItem {
   final NutritionDataSource nutritionSource;
   final bool canSaveAsCustomFood;
   final bool saveAsCustomFood;
+  final bool editedInReview;
   final List<NutritionAlternative> alternatives;
 
   const DraftMealItem({
@@ -156,6 +158,7 @@ class DraftMealItem {
     this.nutritionSource = NutritionDataSource.aiEstimate,
     this.canSaveAsCustomFood = false,
     this.saveAsCustomFood = false,
+    this.editedInReview = false,
     this.alternatives = const [],
   });
 
@@ -164,6 +167,19 @@ class DraftMealItem {
   double get carbs => _safeScalePer100g(carbsPer100g, grams);
   double get fat => _safeScalePer100g(fatPer100g, grams);
   double get fiber => _safeScalePer100g(fiberPer100g, grams);
+
+  bool get isExternalNutritionSource =>
+      nutritionSource == NutritionDataSource.openFoodFacts ||
+      nutritionSource == NutritionDataSource.webSearch ||
+      nutritionSource == NutritionDataSource.aiEstimate;
+
+  /// Deterministic eligibility rule for "Só salvar na base (N)" and opt-in
+  /// persistence in `custom_foods`: eligible ONLY for external sources
+  /// (`OPEN_FOOD_FACTS`, `WEB_SEARCH`, `AI_ESTIMATE`, label OCR) OR when name
+  /// or per-100g macros were edited during review. Intact `TACO` and unedited
+  /// `CUSTOM` items are excluded to avoid catalog duplication.
+  bool get isEligibleForCatalogSave =>
+      isExternalNutritionSource || source == 'label_ocr' || editedInReview;
 
   DraftMealItem copyWith({
     String? tempId,
@@ -185,6 +201,7 @@ class DraftMealItem {
     NutritionDataSource? nutritionSource,
     bool? canSaveAsCustomFood,
     bool? saveAsCustomFood,
+    bool? editedInReview,
     List<NutritionAlternative>? alternatives,
   }) {
     return DraftMealItem(
@@ -204,6 +221,7 @@ class DraftMealItem {
       nutritionSource: nutritionSource ?? this.nutritionSource,
       canSaveAsCustomFood: canSaveAsCustomFood ?? this.canSaveAsCustomFood,
       saveAsCustomFood: saveAsCustomFood ?? this.saveAsCustomFood,
+      editedInReview: editedInReview ?? this.editedInReview,
       alternatives: alternatives ?? this.alternatives,
     );
   }
@@ -228,6 +246,7 @@ class DraftMealItem {
       nutritionSource: alt.source,
       canSaveAsCustomFood: false,
       saveAsCustomFood: false,
+      editedInReview: false,
       alternatives: alternatives,
     );
   }
@@ -239,6 +258,7 @@ class DraftMealItem {
     String source = 'manual',
     bool canSaveAsCustomFood = false,
     bool saveAsCustomFood = false,
+    bool editedInReview = false,
     List<NutritionAlternative> alternatives = const [],
   }) {
     final safeGrams = grams ?? food.defaultServingG;
@@ -259,9 +279,63 @@ class DraftMealItem {
       nutritionSource: NutritionDataSource.fromFoodSource(food.source),
       canSaveAsCustomFood: canSaveAsCustomFood,
       saveAsCustomFood: saveAsCustomFood,
+      editedInReview: editedInReview,
       alternatives: alternatives,
     );
   }
+
+  RecipeIngredient toRecipeIngredient() => RecipeIngredient(
+        id: tempId,
+        foodId: foodId,
+        name: name,
+        source: nutritionSource.apiValue,
+        grams: grams,
+        kcalPer100g: kcalPer100g,
+        proteinPer100g: proteinPer100g,
+        carbsPer100g: carbsPer100g,
+        fatPer100g: fatPer100g,
+        fiberPer100g: fiberPer100g,
+      );
+
+  factory DraftMealItem.fromRecipeIngredient(
+    RecipeIngredient ingredient, {
+    List<NutritionAlternative> alternatives = const [],
+  }) {
+    final safeGrams =
+        (ingredient.grams.isFinite && ingredient.grams > 0)
+            ? ingredient.grams
+            : 100.0;
+    return DraftMealItem(
+      tempId: ingredient.id,
+      foodId: ingredient.foodId,
+      name: ingredient.name,
+      grams: safeGrams,
+      kcalPer100g: ingredient.kcalPer100g,
+      proteinPer100g: ingredient.proteinPer100g,
+      carbsPer100g: ingredient.carbsPer100g,
+      fatPer100g: ingredient.fatPer100g,
+      fiberPer100g: ingredient.fiberPer100g,
+      source: 'recipe',
+      nutritionSource: NutritionDataSource.fromApiValue(ingredient.source),
+      canSaveAsCustomFood: false,
+      saveAsCustomFood: false,
+      alternatives: alternatives,
+    );
+  }
+}
+
+/// Resolves the exact subset of items that "Só salvar na base (N)" will save
+/// into `custom_foods`:
+/// - 0 eligible items -> empty (button hidden)
+/// - 1 eligible item -> that item directly (no need to toggle switch first)
+/// - 2+ eligible items -> only switch-selected items if any switch is ON,
+///   otherwise all eligible items.
+List<DraftMealItem> resolveItemsToSaveToCatalog(List<DraftMealItem> items) {
+  final eligible = items.where((i) => i.isEligibleForCatalogSave).toList();
+  if (eligible.isEmpty) return const [];
+  if (eligible.length == 1) return eligible;
+  final optedIn = eligible.where((i) => i.saveAsCustomFood).toList();
+  return optedIn.isNotEmpty ? optedIn : eligible;
 }
 
 /// Result returned by Gemini audio, dish vision, or text fallback parsing.
@@ -279,11 +353,36 @@ class AiMealParseResult {
   });
 }
 
+/// Result returned by Gemini audio or text parsing in Recipe Mode.
+/// Extracts all full-pot ingredients, estimated ready yield, and suggested
+/// immediate serving portion so `RecipeEditorSheet` can materialize density
+/// deterministically in Dart.
+class AiRecipeParseResult {
+  final String? verbatimTranscript;
+  final String recipeName;
+  final double estimatedYieldG;
+  final double suggestedPortionG;
+  final String? notes;
+  final MealType suggestedMealType;
+  final List<DraftMealItem> ingredients;
+
+  const AiRecipeParseResult({
+    this.verbatimTranscript,
+    required this.recipeName,
+    required this.estimatedYieldG,
+    required this.suggestedPortionG,
+    this.notes,
+    required this.suggestedMealType,
+    required this.ingredients,
+  });
+}
+
 /// Structured OCR extraction of a packaged product's nutrition facts label per 100g.
 class NutritionLabelOcrResult {
   final String name;
   final String? brand;
   final String category;
+  final String? barcode;
   final double kcalPer100g;
   final double proteinPer100g;
   final double carbsPer100g;
@@ -296,6 +395,7 @@ class NutritionLabelOcrResult {
     required this.name,
     this.brand,
     this.category = 'Embalados',
+    this.barcode,
     required this.kcalPer100g,
     required this.proteinPer100g,
     required this.carbsPer100g,
@@ -304,31 +404,73 @@ class NutritionLabelOcrResult {
     this.servingG = 100,
     this.servingLabel,
   });
+
+  /// Converts a label OCR result into an eligible [DraftMealItem] for
+  /// `ReviewItemsSheet`, preserving any scanned EAN [barcode] passthrough.
+  DraftMealItem toDraftMealItem({
+    required String tempId,
+    String? barcodeOverride,
+  }) {
+    final effectiveBarcode = (barcodeOverride ?? barcode)?.trim();
+    final safeGrams =
+        (servingG.isFinite && servingG > 0) ? servingG.clamp(1.0, 2000.0) : 100.0;
+    return DraftMealItem(
+      tempId: tempId,
+      name: name.trim().isEmpty ? 'Alimento escaneado' : name.trim(),
+      brand: (brand != null && brand!.trim().isNotEmpty) ? brand!.trim() : null,
+      barcode: (effectiveBarcode != null && effectiveBarcode.isNotEmpty)
+          ? effectiveBarcode
+          : null,
+      grams: safeGrams,
+      kcalPer100g: kcalPer100g,
+      proteinPer100g: proteinPer100g,
+      carbsPer100g: carbsPer100g,
+      fatPer100g: fatPer100g,
+      fiberPer100g: fiberPer100g,
+      householdMeasureNote: (servingLabel != null && servingLabel!.trim().isNotEmpty)
+          ? servingLabel!.trim()
+          : '1 porção (${safeGrams.round()}g)',
+      source: 'label_ocr',
+      nutritionSource: NutritionDataSource.aiEstimate,
+      canSaveAsCustomFood: true,
+      saveAsCustomFood: false,
+    );
+  }
 }
 
 enum PendingAiInputKind { audio, dishPhoto, labelPhoto, text }
+
+/// Distinguishes standard meal logging vs. recipe materialization so 1-tap
+/// retry after HTTP 503 re-enters the exact originating pipeline and sheet.
+enum PendingAiTargetMode { meal, recipe }
 
 /// Preserves captured audio bytes, photo bytes, or free text when Gemini fails
 /// after all transient retries (e.g., persistent HTTP 503 or offline network),
 /// allowing 1-tap retry without forcing the user to re-record or re-shoot.
 class PendingAiInput {
   final PendingAiInputKind kind;
+  final PendingAiTargetMode targetMode;
   final Uint8List? bytes;
   final String? mimeType;
   final Duration? audioDuration;
   final String? textDescription;
+  final String? initialBarcode;
   final String errorMessage;
   final DateTime failedAt;
 
   const PendingAiInput({
     required this.kind,
+    this.targetMode = PendingAiTargetMode.meal,
     this.bytes,
     this.mimeType,
     this.audioDuration,
     this.textDescription,
+    this.initialBarcode,
     required this.errorMessage,
     required this.failedAt,
   });
+
+  bool get isRecipeMode => targetMode == PendingAiTargetMode.recipe;
 
   String get inputSummaryLabel {
     switch (kind) {
@@ -336,9 +478,10 @@ class PendingAiInput {
         final secs = audioDuration?.inSeconds ?? 0;
         final m = (secs ~/ 60).toString().padLeft(2, '0');
         final s = (secs % 60).toString().padLeft(2, '0');
+        final prefix = isRecipeMode ? 'Áudio de receita' : 'Áudio gravado';
         return secs > 0
-            ? 'Áudio gravado ($m:$s) preservado'
-            : 'Áudio gravado preservado';
+            ? '$prefix ($m:$s) preservado'
+            : '$prefix preservado';
       case PendingAiInputKind.dishPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
         return kb > 0
@@ -350,7 +493,9 @@ class PendingAiInput {
             ? 'Foto do rótulo ($kb KB) preservada'
             : 'Foto do rótulo preservada';
       case PendingAiInputKind.text:
-        return 'Descrição preservada para reenvio';
+        return isRecipeMode
+            ? 'Descrição de receita preservada para reenvio'
+            : 'Descrição preservada para reenvio';
     }
   }
 }

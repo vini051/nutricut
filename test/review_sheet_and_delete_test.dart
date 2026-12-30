@@ -972,4 +972,303 @@ void main() {
       },
     );
   });
+
+  group('Prompt Cirúrgico — Só salvar na base (N) no ReviewItemsSheet', () {
+    testWidgets(
+      'button is hidden for intact TACO / unedited CUSTOM items and appears after manual edit',
+      (tester) async {
+        final intactTaco = DraftMealItem(
+          tempId: 'taco-intact',
+          foodId: 'taco_003',
+          name: 'Arroz, tipo 1, cozido',
+          grams: 150,
+          kcalPer100g: 128,
+          proteinPer100g: 2.5,
+          carbsPer100g: 28.1,
+          fatPer100g: 0.2,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.taco,
+          canSaveAsCustomFood: false,
+        );
+        final intactCustom = DraftMealItem(
+          tempId: 'custom-intact',
+          foodId: 'custom_1',
+          name: 'Whey Caseiro',
+          grams: 30,
+          kcalPer100g: 390,
+          proteinPer100g: 78,
+          carbsPer100g: 8,
+          fatPer100g: 4,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.custom,
+          canSaveAsCustomFood: false,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: Scaffold(
+              body: ReviewItemsSheet(
+                initialItems: [intactTaco, intactCustom],
+                initialMealType: MealType.lunch,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Hidden when only intact TACO and unedited CUSTOM exist
+        expect(
+          find.byKey(const Key('review_save_catalog_only_button')),
+          findsNothing,
+        );
+
+        // Manually editing the TACO item makes it eligible -> button appears as (1)!
+        await tester.tap(find.byKey(const Key('review_edit_macros_taco-intact')));
+        await tester.pumpAndSettle();
+
+        final textFields = find.byType(TextFormField);
+        await tester.enterText(textFields.at(0), 'Arroz Temperado Especial');
+        await tester.tap(find.byKey(const Key('edit_draft_apply_button')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('review_save_catalog_only_button')),
+          findsOneWidget,
+        );
+        expect(find.text('Só salvar na base (1)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'with 1 eligible external item (barcode/label), tapping Só salvar na base (1) works without switch ON and returns saveToCatalogOnly=true',
+      (tester) async {
+        final barcodeItem = DraftMealItem(
+          tempId: 'off-barcode-1',
+          name: 'Iogurte Proteico Zero',
+          brand: 'MarcaFit',
+          barcode: '7891000222333',
+          grams: 160,
+          kcalPer100g: 62,
+          proteinPer100g: 10,
+          carbsPer100g: 4.5,
+          fatPer100g: 0.4,
+          source: 'barcode',
+          nutritionSource: NutritionDataSource.openFoodFacts,
+          canSaveAsCustomFood: true,
+          saveAsCustomFood: false,
+        );
+
+        ReviewConfirmResult? result;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () async {
+                      result = await ReviewItemsSheet.show(
+                        context,
+                        items: [barcodeItem],
+                        mealType: MealType.snack,
+                        headerBadgeText: 'Open Food Facts',
+                      );
+                    },
+                    child: const Text('Abrir Barcode'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Abrir Barcode'));
+        await tester.pumpAndSettle();
+
+        // Switch starts OFF
+        final optInSwitch = tester.widget<Switch>(
+          find.byKey(const Key('review_save_item_off-barcode-1')),
+        );
+        expect(optInSwitch.value, isFalse);
+
+        // Secondary button shows (1) directly
+        expect(find.text('Só salvar na base (1)'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
+        await tester.pumpAndSettle();
+
+        expect(result, isNotNull);
+        expect(result!.saveToCatalogOnly, isTrue);
+        expect(result!.items.length, 1);
+        expect(result!.items.single.barcode, '7891000222333');
+      },
+    );
+
+    test(
+      'DailyLogsNotifier.saveDraftItemsToCatalogOnly saves exclusively to custom_foods with 0 meal_logs writes',
+      () async {
+        final appDb = AppDatabase(
+          overrideDbPath: inMemoryDatabasePath,
+          tacoAssetLoader: () => File('assets/data/taco_base.json').readAsString(),
+        );
+        addTearDown(appDb.close);
+
+        final container = ProviderContainer(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(appDb),
+            syncControllerProvider.overrideWith(_NoOpSyncController.new),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final foodRepo = FoodRepositoryImpl(appDb);
+        final logRepo = MealLogRepositoryImpl(appDb);
+
+        final draft = DraftMealItem(
+          tempId: 'label-ocr-1',
+          name: 'Barra Proteica Crisp',
+          brand: 'NutriBar',
+          barcode: '7895555666777',
+          grams: 45,
+          kcalPer100g: 360,
+          proteinPer100g: 30,
+          carbsPer100g: 34,
+          fatPer100g: 11,
+          source: 'label_ocr',
+          nutritionSource: NutritionDataSource.aiEstimate,
+          canSaveAsCustomFood: true,
+          saveAsCustomFood: false,
+        );
+
+        final savedCount = await container
+            .read(dailyLogsProvider.notifier)
+            .saveDraftItemsToCatalogOnly([draft]);
+
+        expect(savedCount, 1);
+        final customFoods = await foodRepo.getCustomFoods(includeDeleted: true);
+        expect(customFoods.length, 1);
+        expect(customFoods.single.name, 'Barra Proteica Crisp');
+        expect(customFoods.single.barcode, '7895555666777');
+        expect(
+          await appDb.getDirtyPaths(),
+          contains(AppConstants.githubCustomFoodsPath),
+        );
+
+        // STRICT proof: ZERO rows inserted into meal_logs!
+        final allMonths = await logRepo.getDistinctLoggedMonths();
+        expect(allMonths, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'with 2+ eligible items, counter (N) dynamically tracks switch selection and falls back to all eligible when none switched ON',
+      (tester) async {
+        final ext1 = DraftMealItem(
+          tempId: 'ext-1',
+          name: 'Molho Especial',
+          grams: 30,
+          kcalPer100g: 180,
+          proteinPer100g: 2,
+          carbsPer100g: 12,
+          fatPer100g: 14,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.webSearch,
+          canSaveAsCustomFood: true,
+        );
+        final ext2 = DraftMealItem(
+          tempId: 'ext-2',
+          name: 'Bolo Fit Caseiro',
+          grams: 80,
+          kcalPer100g: 210,
+          proteinPer100g: 10,
+          carbsPer100g: 26,
+          fatPer100g: 7,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.aiEstimate,
+          canSaveAsCustomFood: true,
+        );
+        final intactTaco = DraftMealItem(
+          tempId: 'taco-3',
+          foodId: 'taco_003',
+          name: 'Arroz, tipo 1, cozido',
+          grams: 120,
+          kcalPer100g: 128,
+          proteinPer100g: 2.5,
+          carbsPer100g: 28.1,
+          fatPer100g: 0.2,
+          source: 'audio_ai',
+          nutritionSource: NutritionDataSource.taco,
+          canSaveAsCustomFood: false,
+        );
+
+        ReviewConfirmResult? allResult;
+        ReviewConfirmResult? selectedResult;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    FilledButton(
+                      onPressed: () async {
+                        allResult = await ReviewItemsSheet.show(
+                          context,
+                          items: [ext1, ext2, intactTaco],
+                          mealType: MealType.lunch,
+                        );
+                      },
+                      child: const Text('Abrir Todos'),
+                    ),
+                    FilledButton(
+                      onPressed: () async {
+                        selectedResult = await ReviewItemsSheet.show(
+                          context,
+                          items: [ext1, ext2, intactTaco],
+                          mealType: MealType.lunch,
+                        );
+                      },
+                      child: const Text('Abrir Selecionado'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Case 1: No switches ON -> shows (2) and saves both eligible items (excludes intact TACO)
+        await tester.tap(find.text('Abrir Todos'));
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (2)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
+        await tester.pumpAndSettle();
+        expect(allResult, isNotNull);
+        expect(allResult!.saveToCatalogOnly, isTrue);
+        expect(
+          allResult!.items.map((e) => e.tempId).toSet(),
+          {'ext-1', 'ext-2'},
+        );
+
+        // Case 2: Toggle switch ON on ext-1 -> live count updates from (2) to (1) and saves ONLY ext-1!
+        await tester.tap(find.text('Abrir Selecionado'));
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (2)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('review_save_item_ext-1')));
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (1)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
+        await tester.pumpAndSettle();
+        expect(selectedResult, isNotNull);
+        expect(selectedResult!.saveToCatalogOnly, isTrue);
+        expect(selectedResult!.items.map((e) => e.tempId).toList(), ['ext-1']);
+      },
+    );
+  });
 }

@@ -10,10 +10,8 @@ import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/repositories/settings_repository_impl.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/domain/repositories/meal_log_repository.dart';
-import 'package:nutricut/domain/repositories/saved_meal_repository.dart';
 
 class _RemoteFileResult {
   final String sha;
@@ -39,29 +37,35 @@ class SyncReport {
 ///
 /// Partitioned structure in the user's private repository:
 /// - `logs/YYYY-MM.json` (monthly log slice, keeps payload < 50 KB)
-/// - `data/custom_foods.json` (custom foods & saved favorite meals)
+/// - `data/custom_foods.json` (custom foods & materialized recipes)
 /// - `data/settings.json` (daily calorie & macro goals — NEVER credentials)
 ///
 /// Uses SHA comparison + UUID v4 / `updated_at` Last-Write-Wins merge with
-/// soft-delete tombstones (`deleted_at`) and automatic HTTP 409 conflict retry.
+/// minimal soft-delete tombstones (`id` + `deleted_at`), 30-day TTL garbage
+/// collection, `synced_at` tracking, and automatic HTTP 409/422 conflict retry.
 class GitHubSyncService {
+  static const Duration tombstoneTtl = Duration(days: 30);
+
   final AppDatabase _appDb;
   final SecureStorageService _secureStorage;
   final MealLogRepository _mealLogRepo;
   final FoodRepository _foodRepo;
-  final SavedMealRepository _savedMealRepo;
   final SettingsRepositoryImpl _settingsRepo;
   final http.Client _client;
+  final DateTime Function() _clock;
 
   GitHubSyncService({
     required this._appDb,
     required this._secureStorage,
     required this._mealLogRepo,
     required this._foodRepo,
-    required this._savedMealRepo,
     required this._settingsRepo,
     http.Client? client,
-  }) : _client = client ?? http.Client();
+    DateTime Function()? clock,
+  })  : _client = client ?? http.Client(),
+        _clock = clock ?? (() => DateTime.now().toUtc());
+
+  DateTime _nowUtc() => _clock().toUtc();
 
   Future<bool> isConfigured() async {
     final settings = await _settingsRepo.loadSettings();
@@ -167,7 +171,7 @@ class GitHubSyncService {
 
     final dirtyPaths = (await _appDb.getDirtyPaths()).toSet();
     final monthsToSync = <String>{
-      activeYearMonth ?? AppDateUtils.toYearMonth(DateTime.now()),
+      activeYearMonth ?? AppDateUtils.toYearMonth(_nowUtc().toLocal()),
     };
 
     for (final path in dirtyPaths) {
@@ -325,6 +329,137 @@ class GitHubSyncService {
     );
   }
 
+  /// Parses `data/custom_foods.json` custom foods with full backward
+  /// compatibility: supports both v2 (`custom_foods` active-only + minimal
+  /// `tombstones`) and legacy v1 (soft-deleted full objects inside `custom_foods`).
+  static ({List<FoodItem> items, bool hadLegacyDeleted}) parseRemoteCustomFoods(
+    Map<String, dynamic> json, {
+    DateTime? syncedAt,
+  }) {
+    final byId = <String, FoodItem>{};
+    var hadLegacyDeleted = false;
+
+    final rawFoods = (json['custom_foods'] as List<dynamic>? ?? []);
+    for (final raw in rawFoods) {
+      if (raw is! Map<String, dynamic>) continue;
+      final item = FoodItem.fromSyncJson(raw, syncedAt: syncedAt);
+      if (item.isDeleted) hadLegacyDeleted = true;
+      byId[item.id] = item;
+    }
+
+    final rawTombstones = <dynamic>[
+      ...(json['tombstones'] as List<dynamic>? ?? const []),
+      ...(json['custom_food_tombstones'] as List<dynamic>? ?? const []),
+    ];
+    for (final raw in rawTombstones) {
+      if (raw is! Map<String, dynamic>) continue;
+      final rawId = (raw['id'] as String?)?.trim() ?? '';
+      if (rawId.isEmpty) continue;
+      final tomb = FoodItem.fromMinimalTombstoneJson(raw, syncedAt: syncedAt);
+      final existing = byId[tomb.id];
+      if (existing == null || !tomb.updatedAt.isBefore(existing.updatedAt)) {
+        byId[tomb.id] = tomb;
+      }
+    }
+
+    return (items: byId.values.toList(), hadLegacyDeleted: hadLegacyDeleted);
+  }
+
+  /// Parses `logs/YYYY-MM.json` with full backward compatibility: supports both
+  /// v2 (`entries` active-only + minimal `tombstones`) and legacy v1.
+  static ({List<MealLogEntry> items, bool hadLegacyDeleted})
+      parseRemoteLogEntries(
+    Map<String, dynamic> json, {
+    required String yearMonth,
+    DateTime? syncedAt,
+  }) {
+    final byId = <String, MealLogEntry>{};
+    var hadLegacyDeleted = false;
+
+    final rawEntries = (json['entries'] as List<dynamic>? ?? []);
+    for (final raw in rawEntries) {
+      if (raw is! Map<String, dynamic>) continue;
+      final entry = MealLogEntry.fromSyncJson(raw, syncedAt: syncedAt);
+      if (entry.isDeleted) hadLegacyDeleted = true;
+      byId[entry.id] = entry;
+    }
+
+    final rawTombstones = (json['tombstones'] as List<dynamic>? ?? const []);
+    for (final raw in rawTombstones) {
+      if (raw is! Map<String, dynamic>) continue;
+      final rawId = (raw['id'] as String?)?.trim() ?? '';
+      if (rawId.isEmpty) continue;
+      final tomb = MealLogEntry.fromMinimalTombstoneJson(
+        raw,
+        yearMonth: yearMonth,
+        syncedAt: syncedAt,
+      );
+      final existing = byId[tomb.id];
+      if (existing == null || !tomb.updatedAt.isBefore(existing.updatedAt)) {
+        byId[tomb.id] = tomb;
+      }
+    }
+
+    return (items: byId.values.toList(), hadLegacyDeleted: hadLegacyDeleted);
+  }
+
+  /// Partitions merged records into active items, retained minimal tombstones,
+  /// and expired tombstones eligible for 30-day TTL garbage collection (only
+  /// when `nowUtc.difference(deletedAt) > ttl` AND `id` is not active locally
+  /// or remotely).
+  static CompactedSyncPartition<T> compactPartition<T>({
+    required List<T> merged,
+    required List<T> local,
+    required List<T> remote,
+    required String Function(T) idOf,
+    required DateTime? Function(T) deletedAtOf,
+    required DateTime nowUtc,
+    Duration ttl = tombstoneTtl,
+  }) {
+    final activeLocalIds = <String>{
+      for (final item in local)
+        if (deletedAtOf(item) == null) idOf(item),
+    };
+    final activeRemoteIds = <String>{
+      for (final item in remote)
+        if (deletedAtOf(item) == null) idOf(item),
+    };
+    final remoteIds = <String>{for (final item in remote) idOf(item)};
+
+    final active = <T>[];
+    final retainedTombstones = <T>[];
+    final expiredTombstoneIds = <String>[];
+    var remoteHadExpired = false;
+
+    for (final item in merged) {
+      final deletedAt = deletedAtOf(item);
+      if (deletedAt == null) {
+        active.add(item);
+        continue;
+      }
+      final id = idOf(item);
+      final isExpired = nowUtc.difference(deletedAt.toUtc()) > ttl;
+      final isActiveAnywhere =
+          activeLocalIds.contains(id) || activeRemoteIds.contains(id);
+
+      if (isExpired && !isActiveAnywhere) {
+        expiredTombstoneIds.add(id);
+        if (remoteIds.contains(id)) {
+          remoteHadExpired = true;
+        }
+      } else {
+        retainedTombstones.add(item);
+      }
+    }
+
+    return CompactedSyncPartition<T>(
+      active: active,
+      retainedTombstones: retainedTombstones,
+      expiredTombstoneIds: expiredTombstoneIds,
+      remoteHadExpiredTombstones: remoteHadExpired,
+    );
+  }
+
   Future<SyncReport> _syncCustomFoodsFile({
     required String owner,
     required String repo,
@@ -334,6 +469,7 @@ class GitHubSyncService {
     required bool createIfMissing,
   }) async {
     const path = AppConstants.githubCustomFoodsPath;
+    final nowUtc = _nowUtc();
     final storedSha = await _appDb.getStoredSha(path);
     final remote = await _getRemoteFile(
       owner: owner,
@@ -344,57 +480,72 @@ class GitHubSyncService {
     );
 
     final localFoods = await _foodRepo.getCustomFoods(includeDeleted: true);
-    final localSavedMeals = await _savedMealRepo.getSavedMeals(
-      includeDeleted: true,
+
+    final hasExpiredLocal = localFoods.any(
+      (f) => f.isDeleted && nowUtc.difference(f.deletedAt!.toUtc()) > tombstoneTtl,
     );
 
     var mergedFoods = localFoods;
-    var mergedMeals = localSavedMeals;
+    var remoteFoods = const <FoodItem>[];
     var pulled = 0;
     var mergedCount = 0;
     var remoteDiffersAfterMerge = false;
+    var hadLegacyRemoteFormat = false;
 
-    if (remote != null && (remote.sha != storedSha || isDirty)) {
-      final remoteFoodsRaw =
-          (remote.json['custom_foods'] as List<dynamic>? ?? []);
-      final remoteMealsRaw =
-          (remote.json['saved_meals'] as List<dynamic>? ?? []);
-
-      final remoteFoods = remoteFoodsRaw
-          .whereType<Map<String, dynamic>>()
-          .map(FoodItem.fromSyncJson)
-          .toList();
-      final remoteMeals = remoteMealsRaw
-          .whereType<Map<String, dynamic>>()
-          .map(SavedMeal.fromSyncJson)
-          .toList();
+    if (remote != null &&
+        (remote.sha != storedSha || isDirty || hasExpiredLocal)) {
+      final parsedFoods = parseRemoteCustomFoods(remote.json, syncedAt: nowUtc);
+      remoteFoods = parsedFoods.items;
+      hadLegacyRemoteFormat = parsedFoods.hadLegacyDeleted;
 
       final foodMerge = mergeCustomFoods(localFoods, remoteFoods);
-      final mealMerge = mergeSavedMeals(localSavedMeals, remoteMeals);
-
       mergedFoods = foodMerge.merged;
-      mergedMeals = mealMerge.merged;
 
-      if (foodMerge.toUpdateLocally.isNotEmpty) {
-        await _foodRepo.upsertMany(foodMerge.toUpdateLocally);
-        mergedCount += foodMerge.toUpdateLocally.length;
+      final preCompactFoods = compactPartition<FoodItem>(
+        merged: mergedFoods,
+        local: localFoods,
+        remote: remoteFoods,
+        idOf: (f) => f.id,
+        deletedAtOf: (f) => f.deletedAt,
+        nowUtc: nowUtc,
+      );
+
+      final expiredFoodSet = preCompactFoods.expiredTombstoneIds.toSet();
+      final foodsToUpsert = foodMerge.toUpdateLocally
+          .where((f) => !expiredFoodSet.contains(f.id))
+          .toList();
+
+      if (foodsToUpsert.isNotEmpty) {
+        await _foodRepo.upsertMany(foodsToUpsert);
+        mergedCount += foodsToUpsert.length;
+        pulled = 1;
       }
-      if (mealMerge.toUpdateLocally.isNotEmpty) {
-        await _savedMealRepo.upsertManyFromSync(mealMerge.toUpdateLocally);
-        mergedCount += mealMerge.toUpdateLocally.length;
-      }
-      if (mergedCount > 0) pulled = 1;
       remoteDiffersAfterMerge =
-          foodMerge.remoteNeedsUpdate || mealMerge.remoteNeedsUpdate;
+          foodMerge.remoteNeedsUpdate ||
+          preCompactFoods.remoteHadExpiredTombstones ||
+          hadLegacyRemoteFormat;
     }
+
+    var compactedFoods = compactPartition<FoodItem>(
+      merged: mergedFoods,
+      local: localFoods,
+      remote: remoteFoods,
+      idOf: (f) => f.id,
+      deletedAtOf: (f) => f.deletedAt,
+      nowUtc: nowUtc,
+    );
 
     final needsPush =
         isDirty ||
         remoteDiffersAfterMerge ||
-        (remote == null && (createIfMissing || mergedFoods.isNotEmpty || mergedMeals.isNotEmpty));
+        (remote == null &&
+            (createIfMissing || compactedFoods.retainedAll.isNotEmpty));
 
     var pushed = 0;
     if (needsPush) {
+      var pushedFoodIds = compactedFoods.retainedAll.map((f) => f.id).toList();
+      var expiredFoodIds = List<String>.from(compactedFoods.expiredTombstoneIds);
+
       final newSha = await _putWithConflictRetry(
         owner: owner,
         repo: repo,
@@ -402,47 +553,66 @@ class GitHubSyncService {
         pat: pat,
         path: path,
         initialSha: remote?.sha,
-        commitMessage: 'nutricut: sync custom foods & favorite meals',
+        commitMessage: 'nutricut: sync custom foods & recipes',
         buildPayload: (freshRemote) async {
-          var latestFoods = mergedFoods;
-          var latestMeals = mergedMeals;
-          if (freshRemote != null) {
-            final freshRemoteFoods =
-                (freshRemote.json['custom_foods'] as List<dynamic>? ?? [])
-                    .whereType<Map<String, dynamic>>()
-                    .map(FoodItem.fromSyncJson)
-                    .toList();
-            final freshRemoteMeals =
-                (freshRemote.json['saved_meals'] as List<dynamic>? ?? [])
-                    .whereType<Map<String, dynamic>>()
-                    .map(SavedMeal.fromSyncJson)
-                    .toList();
+          var latestFoodsCompacted = compactedFoods;
+          final payloadNowUtc = _nowUtc();
 
-            final remergedFoods = mergeCustomFoods(mergedFoods, freshRemoteFoods);
-            final remergedMeals = mergeSavedMeals(mergedMeals, freshRemoteMeals);
-            if (remergedFoods.toUpdateLocally.isNotEmpty) {
-              await _foodRepo.upsertMany(remergedFoods.toUpdateLocally);
-              mergedCount += remergedFoods.toUpdateLocally.length;
+          if (freshRemote != null) {
+            final parsedFreshFoods = parseRemoteCustomFoods(
+              freshRemote.json,
+              syncedAt: payloadNowUtc,
+            );
+            final remergedFoods = mergeCustomFoods(
+              mergedFoods,
+              parsedFreshFoods.items,
+            );
+
+            latestFoodsCompacted = compactPartition<FoodItem>(
+              merged: remergedFoods.merged,
+              local: mergedFoods,
+              remote: parsedFreshFoods.items,
+              idOf: (f) => f.id,
+              deletedAtOf: (f) => f.deletedAt,
+              nowUtc: payloadNowUtc,
+            );
+
+            final expFoodSet = latestFoodsCompacted.expiredTombstoneIds.toSet();
+            final freshFoodsToUpsert = remergedFoods.toUpdateLocally
+                .where((f) => !expFoodSet.contains(f.id))
+                .toList();
+
+            if (freshFoodsToUpsert.isNotEmpty) {
+              await _foodRepo.upsertMany(freshFoodsToUpsert);
+              mergedCount += freshFoodsToUpsert.length;
               pulled = 1;
             }
-            if (remergedMeals.toUpdateLocally.isNotEmpty) {
-              await _savedMealRepo.upsertManyFromSync(
-                remergedMeals.toUpdateLocally,
-              );
-              mergedCount += remergedMeals.toUpdateLocally.length;
-              pulled = 1;
-            }
-            latestFoods = remergedFoods.merged;
-            latestMeals = remergedMeals.merged;
           }
+
+          pushedFoodIds =
+              latestFoodsCompacted.retainedAll.map((f) => f.id).toList();
+          expiredFoodIds =
+              List<String>.from(latestFoodsCompacted.expiredTombstoneIds);
+
           return {
-            'schema_version': 1,
-            'updated_at': DateTime.now().toUtc().toIso8601String(),
-            'custom_foods': latestFoods.map((f) => f.toSyncJson()).toList(),
-            'saved_meals': latestMeals.map((m) => m.toSyncJson()).toList(),
+            'schema_version': 2,
+            'updated_at': payloadNowUtc.toIso8601String(),
+            'custom_foods': latestFoodsCompacted.active
+                .map((f) => f.toSyncJson())
+                .toList(),
+            'tombstones': latestFoodsCompacted.retainedTombstones
+                .map((f) => f.toMinimalTombstoneJson())
+                .toList(),
           };
         },
       );
+
+      // Push confirmed: stamp `synced_at` on pushed records and physically
+      // garbage-collect expired tombstones from local SQLite.
+      final pushSyncedAt = _nowUtc();
+      await _foodRepo.markSynced(pushedFoodIds, pushSyncedAt);
+      await _foodRepo.hardDeleteByIds(expiredFoodIds);
+
       await _appDb.updateSyncMetadata(
         filePath: path,
         remoteSha: newSha,
@@ -450,6 +620,11 @@ class GitHubSyncService {
       );
       pushed = 1;
     } else if (remote != null) {
+      // Remote is already up-to-date and does not contain expired tombstones:
+      // safely clean up any expired local tombstones.
+      if (compactedFoods.expiredTombstoneIds.isNotEmpty) {
+        await _foodRepo.hardDeleteByIds(compactedFoods.expiredTombstoneIds);
+      }
       await _appDb.updateSyncMetadata(
         filePath: path,
         remoteSha: remote.sha,
@@ -475,6 +650,7 @@ class GitHubSyncService {
     required bool createIfMissing,
   }) async {
     final path = AppConstants.githubMonthlyLogPath(yearMonth);
+    final nowUtc = _nowUtc();
     final storedSha = await _appDb.getStoredSha(path);
     final remote = await _getRemoteFile(
       owner: owner,
@@ -488,35 +664,74 @@ class GitHubSyncService {
       yearMonth,
       includeDeleted: true,
     );
+    final hasExpiredLocal = localLogs.any(
+      (e) => e.isDeleted && nowUtc.difference(e.deletedAt!.toUtc()) > tombstoneTtl,
+    );
 
     var mergedLogs = localLogs;
+    var remoteEntries = const <MealLogEntry>[];
     var pulled = 0;
     var mergedCount = 0;
     var remoteNeedsUpdate = false;
+    var hadLegacyRemoteFormat = false;
 
-    if (remote != null && (remote.sha != storedSha || isDirty)) {
-      final remoteEntriesRaw = (remote.json['entries'] as List<dynamic>? ?? []);
-      final remoteEntries = remoteEntriesRaw
-          .map((e) => MealLogEntry.fromSyncJson(e as Map<String, dynamic>))
-          .toList();
+    if (remote != null &&
+        (remote.sha != storedSha || isDirty || hasExpiredLocal)) {
+      final parsedRemote = parseRemoteLogEntries(
+        remote.json,
+        yearMonth: yearMonth,
+        syncedAt: nowUtc,
+      );
+      remoteEntries = parsedRemote.items;
+      hadLegacyRemoteFormat = parsedRemote.hadLegacyDeleted;
 
       final merge = mergeLogs(localLogs, remoteEntries);
       mergedLogs = merge.merged;
-      if (merge.toUpdateLocally.isNotEmpty) {
-        await _mealLogRepo.upsertManyFromSync(merge.toUpdateLocally);
-        mergedCount = merge.toUpdateLocally.length;
+
+      final preCompact = compactPartition<MealLogEntry>(
+        merged: mergedLogs,
+        local: localLogs,
+        remote: remoteEntries,
+        idOf: (e) => e.id,
+        deletedAtOf: (e) => e.deletedAt,
+        nowUtc: nowUtc,
+      );
+      final expiredSet = preCompact.expiredTombstoneIds.toSet();
+      final logsToUpsert = merge.toUpdateLocally
+          .where((e) => !expiredSet.contains(e.id))
+          .toList();
+
+      if (logsToUpsert.isNotEmpty) {
+        await _mealLogRepo.upsertManyFromSync(logsToUpsert);
+        mergedCount = logsToUpsert.length;
         pulled = 1;
       }
-      remoteNeedsUpdate = merge.remoteNeedsUpdate;
+      remoteNeedsUpdate =
+          merge.remoteNeedsUpdate ||
+          preCompact.remoteHadExpiredTombstones ||
+          hadLegacyRemoteFormat;
     }
+
+    final compactedLogs = compactPartition<MealLogEntry>(
+      merged: mergedLogs,
+      local: localLogs,
+      remote: remoteEntries,
+      idOf: (e) => e.id,
+      deletedAtOf: (e) => e.deletedAt,
+      nowUtc: nowUtc,
+    );
 
     final needsPush =
         isDirty ||
         remoteNeedsUpdate ||
-        (remote == null && (createIfMissing || mergedLogs.isNotEmpty));
+        (remote == null &&
+            (createIfMissing || compactedLogs.retainedAll.isNotEmpty));
 
     var pushed = 0;
     if (needsPush) {
+      var pushedLogIds = compactedLogs.retainedAll.map((e) => e.id).toList();
+      var expiredLogIds = List<String>.from(compactedLogs.expiredTombstoneIds);
+
       final newSha = await _putWithConflictRetry(
         owner: owner,
         repo: repo,
@@ -526,28 +741,57 @@ class GitHubSyncService {
         initialSha: remote?.sha,
         commitMessage: 'nutricut: sync logs/$yearMonth',
         buildPayload: (freshRemote) async {
-          var latestLogs = mergedLogs;
+          var latestCompacted = compactedLogs;
+          final payloadNowUtc = _nowUtc();
+
           if (freshRemote != null) {
-            final freshRemoteEntries =
-                (freshRemote.json['entries'] as List<dynamic>? ?? [])
-                    .map(
-                      (e) => MealLogEntry.fromSyncJson(e as Map<String, dynamic>),
-                    )
-                    .toList();
-            final remerged = mergeLogs(mergedLogs, freshRemoteEntries);
-            if (remerged.toUpdateLocally.isNotEmpty) {
-              await _mealLogRepo.upsertManyFromSync(remerged.toUpdateLocally);
+            final parsedFresh = parseRemoteLogEntries(
+              freshRemote.json,
+              yearMonth: yearMonth,
+              syncedAt: payloadNowUtc,
+            );
+            final remerged = mergeLogs(mergedLogs, parsedFresh.items);
+            latestCompacted = compactPartition<MealLogEntry>(
+              merged: remerged.merged,
+              local: mergedLogs,
+              remote: parsedFresh.items,
+              idOf: (e) => e.id,
+              deletedAtOf: (e) => e.deletedAt,
+              nowUtc: payloadNowUtc,
+            );
+            final expSet = latestCompacted.expiredTombstoneIds.toSet();
+            final freshToUpsert = remerged.toUpdateLocally
+                .where((e) => !expSet.contains(e.id))
+                .toList();
+            if (freshToUpsert.isNotEmpty) {
+              await _mealLogRepo.upsertManyFromSync(freshToUpsert);
+              mergedCount += freshToUpsert.length;
+              pulled = 1;
             }
-            latestLogs = remerged.merged;
           }
+
+          pushedLogIds = latestCompacted.retainedAll.map((e) => e.id).toList();
+          expiredLogIds = List<String>.from(latestCompacted.expiredTombstoneIds);
+
           return {
-            'schema_version': 1,
+            'schema_version': 2,
             'year_month': yearMonth,
-            'updated_at': DateTime.now().toUtc().toIso8601String(),
-            'entries': latestLogs.map((e) => e.toSyncJson()).toList(),
+            'updated_at': payloadNowUtc.toIso8601String(),
+            'entries':
+                latestCompacted.active.map((e) => e.toSyncJson()).toList(),
+            'tombstones': latestCompacted.retainedTombstones
+                .map((e) => e.toMinimalTombstoneJson())
+                .toList(),
           };
         },
       );
+
+      // Push confirmed: stamp `synced_at` on pushed entries and physically
+      // garbage-collect expired tombstones from local SQLite.
+      final pushSyncedAt = _nowUtc();
+      await _mealLogRepo.markSynced(pushedLogIds, pushSyncedAt);
+      await _mealLogRepo.hardDeleteByIds(expiredLogIds);
+
       await _appDb.updateSyncMetadata(
         filePath: path,
         remoteSha: newSha,
@@ -555,6 +799,9 @@ class GitHubSyncService {
       );
       pushed = 1;
     } else if (remote != null) {
+      if (compactedLogs.expiredTombstoneIds.isNotEmpty) {
+        await _mealLogRepo.hardDeleteByIds(compactedLogs.expiredTombstoneIds);
+      }
       await _appDb.updateSyncMetadata(
         filePath: path,
         remoteSha: remote.sha,
@@ -636,54 +883,6 @@ class GitHubSyncService {
 
     final merged = <FoodItem>[];
     final toUpdateLocally = <FoodItem>[];
-    var remoteNeedsUpdate = false;
-
-    for (final id in allIds) {
-      final l = localMap[id];
-      final r = remoteMap[id];
-      if (l != null && r == null) {
-        merged.add(l);
-        remoteNeedsUpdate = true;
-      } else if (l == null && r != null) {
-        merged.add(r);
-        toUpdateLocally.add(r);
-      } else if (l != null && r != null) {
-        if (r.updatedAt.isAfter(l.updatedAt)) {
-          merged.add(r);
-          toUpdateLocally.add(r);
-        } else if (l.updatedAt.isAfter(r.updatedAt)) {
-          merged.add(l);
-          remoteNeedsUpdate = true;
-        } else if (r.isDeleted && !l.isDeleted) {
-          merged.add(r);
-          toUpdateLocally.add(r);
-        } else if (l.isDeleted && !r.isDeleted) {
-          merged.add(l);
-          remoteNeedsUpdate = true;
-        } else {
-          merged.add(l);
-        }
-      }
-    }
-
-    return MergeResult(
-      merged: merged,
-      toUpdateLocally: toUpdateLocally,
-      remoteNeedsUpdate: remoteNeedsUpdate,
-    );
-  }
-
-  /// Pure deterministic UUID + `updated_at` merge for saved favorite meals.
-  static MergeResult<SavedMeal> mergeSavedMeals(
-    List<SavedMeal> local,
-    List<SavedMeal> remote,
-  ) {
-    final localMap = {for (final e in local) e.id: e};
-    final remoteMap = {for (final e in remote) e.id: e};
-    final allIds = {...localMap.keys, ...remoteMap.keys};
-
-    final merged = <SavedMeal>[];
-    final toUpdateLocally = <SavedMeal>[];
     var remoteNeedsUpdate = false;
 
     for (final id in allIds) {
@@ -916,4 +1115,20 @@ class MergeResult<T> {
     required this.toUpdateLocally,
     required this.remoteNeedsUpdate,
   });
+}
+
+class CompactedSyncPartition<T> {
+  final List<T> active;
+  final List<T> retainedTombstones;
+  final List<String> expiredTombstoneIds;
+  final bool remoteHadExpiredTombstones;
+
+  const CompactedSyncPartition({
+    required this.active,
+    required this.retainedTombstones,
+    required this.expiredTombstoneIds,
+    required this.remoteHadExpiredTombstones,
+  });
+
+  List<T> get retainedAll => [...active, ...retainedTombstones];
 }

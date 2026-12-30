@@ -5,7 +5,8 @@ import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 
 /// Expandable meal period card showing kcal & protein subtotals, individual
-/// food entries with fast portion editing, deletion, and "Salvar como Prato Favorito".
+/// food entries with fast portion editing, deletion, bidirectional meal copy,
+/// and "Salvar como receita".
 class MealSectionCard extends StatefulWidget {
   final MealType mealType;
   final List<MealLogEntry> entries;
@@ -13,7 +14,10 @@ class MealSectionCard extends StatefulWidget {
   final ValueChanged<MealLogEntry> onEditEntry;
   final ValueChanged<MealLogEntry> onDeleteEntry;
   final ValueChanged<MealLogEntry>? onLongPressEntry;
-  final VoidCallback onSaveAsFavorite;
+  final VoidCallback onCopyMealTo;
+  final VoidCallback onSaveAsRecipe;
+  final VoidCallback? onCopyFromYesterday;
+  final VoidCallback onCopyFromOtherDay;
 
   const MealSectionCard({
     super.key,
@@ -23,7 +27,10 @@ class MealSectionCard extends StatefulWidget {
     required this.onEditEntry,
     required this.onDeleteEntry,
     this.onLongPressEntry,
-    required this.onSaveAsFavorite,
+    required this.onCopyMealTo,
+    required this.onSaveAsRecipe,
+    this.onCopyFromYesterday,
+    required this.onCopyFromOtherDay,
   });
 
   @override
@@ -111,7 +118,9 @@ class _MealSectionCardState extends State<MealSectionCard> {
                             'Nenhum registro ainda',
                             style: TextStyle(
                               fontSize: 12,
-                              color: scheme.onSurfaceVariant.withValues(alpha: 0.75),
+                              color: scheme.onSurfaceVariant.withValues(
+                                alpha: 0.75,
+                              ),
                             ),
                           ),
                       ],
@@ -119,6 +128,7 @@ class _MealSectionCardState extends State<MealSectionCard> {
                   ),
                   if (hasItems) ...[
                     PopupMenuButton<String>(
+                      key: Key('meal_section_menu_${widget.mealType.key}'),
                       tooltip: 'Opções da refeição',
                       icon: Icon(
                         Icons.more_vert_rounded,
@@ -126,20 +136,35 @@ class _MealSectionCardState extends State<MealSectionCard> {
                         color: scheme.onSurfaceVariant,
                       ),
                       onSelected: (val) {
-                        if (val == 'favorite') {
-                          widget.onSaveAsFavorite();
+                        if (val == 'copy_to') {
+                          widget.onCopyMealTo();
+                        } else if (val == 'save_recipe') {
+                          widget.onSaveAsRecipe();
                         } else if (val == 'add') {
                           widget.onAddToMeal();
                         }
                       },
                       itemBuilder: (_) => const [
                         PopupMenuItem(
-                          value: 'favorite',
+                          value: 'copy_to',
                           child: ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
-                            leading: Icon(Icons.bookmark_add_outlined, size: 20),
-                            title: Text('Salvar como Prato Favorito'),
+                            leading: Icon(Icons.copy_all_rounded, size: 20),
+                            title: Text('Copiar refeição...'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'save_recipe',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              Icons.soup_kitchen_outlined,
+                              size: 20,
+                              color: AppTheme.violetFiber,
+                            ),
+                            title: Text('Salvar como receita'),
                           ),
                         ),
                         PopupMenuItem(
@@ -159,15 +184,101 @@ class _MealSectionCardState extends State<MealSectionCard> {
                           : Icons.keyboard_arrow_down_rounded,
                       color: scheme.onSurfaceVariant,
                     ),
-                  ] else
+                  ] else ...[
+                    if (widget.onCopyFromYesterday != null)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 2),
+                        child: TextButton.icon(
+                          key: Key(
+                            'meal_quick_copy_yesterday_${widget.mealType.key}',
+                          ),
+                          style: TextButton.styleFrom(
+                            foregroundColor: AppTheme.emerald,
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: widget.onCopyFromYesterday,
+                          icon: const Icon(Icons.history_rounded, size: 15),
+                          label: const Text(
+                            'Ontem',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    PopupMenuButton<String>(
+                      key: Key('meal_section_menu_${widget.mealType.key}'),
+                      tooltip: 'Opções da refeição',
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        Icons.more_vert_rounded,
+                        size: 20,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      onSelected: (val) {
+                        if (val == 'copy_yesterday') {
+                          widget.onCopyFromYesterday?.call();
+                        } else if (val == 'copy_from') {
+                          widget.onCopyFromOtherDay();
+                        } else if (val == 'add') {
+                          widget.onAddToMeal();
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        if (widget.onCopyFromYesterday != null)
+                          const PopupMenuItem(
+                            value: 'copy_yesterday',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(
+                                Icons.history_rounded,
+                                size: 20,
+                                color: AppTheme.emerald,
+                              ),
+                              title: Text('Copiar de ontem'),
+                            ),
+                          ),
+                        const PopupMenuItem(
+                          value: 'copy_from',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              Icons.calendar_month_outlined,
+                              size: 20,
+                            ),
+                            title: Text('Copiar de outro dia...'),
+                          ),
+                        ),
+                        const PopupMenuItem(
+                          value: 'add',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.add_rounded, size: 20),
+                            title: Text('Adicionar alimento'),
+                          ),
+                        ),
+                      ],
+                    ),
                     IconButton(
                       tooltip: 'Adicionar alimento em ${widget.mealType.label}',
+                      visualDensity: VisualDensity.compact,
                       icon: Icon(
                         Icons.add_circle_outline_rounded,
                         color: scheme.primary,
                       ),
                       onPressed: widget.onAddToMeal,
                     ),
+                  ],
                 ],
               ),
             ),

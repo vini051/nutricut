@@ -9,36 +9,54 @@ import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 
 /// Deterministic finite state machine for [BarcodeScannerScreen] eliminating
 /// rapid `onDetect` callback loops and SnackBar flickering.
 enum BarcodeScannerStatus { scanning, loading, notFound, error }
 
-enum BarcodeScanAction { foundFood, scanLabelWithAi, manualFoodCreated }
+enum BarcodeScanAction {
+  foundFood,
+  scanLabelWithAi,
+  manualFoodCreated,
+  notFoundBarcode,
+}
 
-/// Structured outcome returned by [BarcodeScannerScreen.open].
+/// Structured outcome returned by [BarcodeScannerScreen.open] and
+/// [BarcodeScannerScreen.openForPicker].
 class BarcodeScanOutcome {
   final BarcodeScanAction action;
   final FoodItem? food;
   final String? barcode;
+  final String? message;
   final bool logImmediately;
 
   const BarcodeScanOutcome.found(FoodItem this.food)
       : action = BarcodeScanAction.foundFood,
         barcode = null,
+        message = null,
         logImmediately = true;
 
   const BarcodeScanOutcome.scanLabelWithAi({this.barcode})
       : action = BarcodeScanAction.scanLabelWithAi,
         food = null,
+        message = null,
         logImmediately = false;
 
   const BarcodeScanOutcome.manualCreated(
     FoodItem this.food, {
     this.logImmediately = true,
   })  : action = BarcodeScanAction.manualFoodCreated,
-        barcode = null;
+        barcode = null,
+        message = null;
+
+  const BarcodeScanOutcome.notFound(
+    String this.barcode, {
+    this.message,
+  })  : action = BarcodeScanAction.notFoundBarcode,
+        food = null,
+        logImmediately = false;
 }
 
 typedef ScannerViewBuilder = Widget Function(
@@ -57,6 +75,11 @@ class BarcodeScannerScreen extends ConsumerStatefulWidget {
   final Future<void> Function()? onPauseScanner;
   final Future<void> Function()? onResumeScanner;
 
+  /// When `true` (used by "+ Novo" / [NutritionLabelEditorSheet]), unrecognized
+  /// barcodes return directly via [BarcodeScanOutcome.notFound] instead of
+  /// launching the standalone 3-action recovery panel.
+  final bool pickerMode;
+
   const BarcodeScannerScreen({
     super.key,
     this.clock,
@@ -64,11 +87,20 @@ class BarcodeScannerScreen extends ConsumerStatefulWidget {
     this.scannerViewBuilder,
     this.onPauseScanner,
     this.onResumeScanner,
+    this.pickerMode = false,
   });
 
   static Future<BarcodeScanOutcome?> open(BuildContext context) {
     return Navigator.of(context).push<BarcodeScanOutcome>(
       MaterialPageRoute(builder: (_) => const BarcodeScannerScreen()),
+    );
+  }
+
+  static Future<BarcodeScanOutcome?> openForPicker(BuildContext context) {
+    return Navigator.of(context).push<BarcodeScanOutcome>(
+      MaterialPageRoute(
+        builder: (_) => const BarcodeScannerScreen(pickerMode: true),
+      ),
     );
   }
 
@@ -199,6 +231,12 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
       }
     } on AppException catch (e) {
       if (!mounted) return;
+      if (widget.pickerMode) {
+        Navigator.of(context).pop(
+          BarcodeScanOutcome.notFound(cleaned, message: e.message),
+        );
+        return;
+      }
       final isNotFound =
           e.type == AppErrorType.notFound || e.type == AppErrorType.validation;
       setState(() {
@@ -210,11 +248,18 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
       });
     } catch (_) {
       if (!mounted) return;
+      final fallbackMsg =
+          'Não foi possível consultar o código $cleaned no momento.';
+      if (widget.pickerMode) {
+        Navigator.of(context).pop(
+          BarcodeScanOutcome.notFound(cleaned, message: fallbackMsg),
+        );
+        return;
+      }
       setState(() {
         _status = BarcodeScannerStatus.error;
         _activeBarcode = cleaned;
-        _statusMessage =
-            'Não foi possível consultar o código $cleaned no momento.';
+        _statusMessage = fallbackMsg;
       });
     }
   }
@@ -235,11 +280,26 @@ class _BarcodeScannerScreenState extends ConsumerState<BarcodeScannerScreen> {
     unawaited(_resumeScanner());
   }
 
-  void _requestLabelOcrWithAi() {
-    AppHaptics.selection();
-    Navigator.of(context).pop(
-      BarcodeScanOutcome.scanLabelWithAi(barcode: _activeBarcode),
-    );
+  bool _isCheckingAiKey = false;
+
+  Future<void> _requestLabelOcrWithAi() async {
+    if (_isCheckingAiKey) return;
+    _isCheckingAiKey = true;
+    try {
+      await AppHaptics.selection();
+      if (!mounted) return;
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'ler rótulos com IA',
+      );
+      if (!hasKey || !mounted) return;
+      Navigator.of(context).pop(
+        BarcodeScanOutcome.scanLabelWithAi(barcode: _activeBarcode),
+      );
+    } finally {
+      _isCheckingAiKey = false;
+    }
   }
 
   Future<void> _createManualFoodForBarcode() async {

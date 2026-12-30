@@ -103,18 +103,12 @@ class AppDatabase {
         'CREATE INDEX IF NOT EXISTS idx_meal_logs_food_recent ON meal_logs(food_id, deleted_at, created_at);',
       );
     }
-
-    if (tables.contains('saved_meals')) {
-      await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_saved_meals_deleted_updated ON saved_meals(deleted_at, updated_at);',
-      );
-    }
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 3) {
       // Force full TACO v3 dataset refresh on existing installations without
-      // touching meal_logs, saved_meals, user_settings, or user custom foods.
+      // touching meal_logs, user_settings, or user custom foods.
       await db.delete(
         'app_meta',
         where: 'key = ?',
@@ -142,6 +136,92 @@ class AppDatabase {
         await batch.commit(noResult: true);
       }
     }
+
+    if (oldVersion < 4) {
+      await _migrateToV4SyncedAt(db);
+    }
+
+    if (oldVersion < 5) {
+      await _migrateToV5Recipes(db);
+    }
+
+    if (oldVersion < 6) {
+      await _migrateToV6DropSavedMeals(db);
+    }
+  }
+
+  /// Idempotent v6 migration: drops obsolete local `saved_meals` table and its
+  /// index without touching `foods` (TACO, custom foods, recipes) or `meal_logs`.
+  Future<void> _migrateToV6DropSavedMeals(Database db) async {
+    await db.execute('DROP INDEX IF EXISTS idx_saved_meals_deleted_updated;');
+    await db.execute('DROP TABLE IF EXISTS saved_meals;');
+  }
+
+  /// Idempotent v5 migration: adds nullable `recipe_yield_g REAL` and
+  /// `recipe_ingredients_json TEXT` to `foods` so materialized recipes live
+  /// directly inside `foods` / `custom_foods.json` with zero parallel tables.
+  Future<void> _migrateToV5Recipes(Database db) async {
+    final tableRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'foods'",
+    );
+    if (tableRows.isEmpty) return;
+
+    final cols = await db.rawQuery("PRAGMA table_info('foods')");
+    final existingCols = {for (final c in cols) c['name'] as String};
+
+    if (!existingCols.contains('recipe_yield_g')) {
+      await db.execute('ALTER TABLE foods ADD COLUMN recipe_yield_g REAL;');
+    }
+    if (!existingCols.contains('recipe_ingredients_json')) {
+      await db.execute(
+        'ALTER TABLE foods ADD COLUMN recipe_ingredients_json TEXT;',
+      );
+    }
+  }
+
+  /// Idempotent v4 migration: adds nullable `synced_at TEXT` to `foods` and
+  /// `meal_logs`.
+  ///
+  /// Critical anti-resurrection rule: pre-existing records already in SQLite
+  /// before v4 are conservatively stamped with `synced_at = COALESCE(updated_at, utcNow)`
+  /// so deleting them after an in-place app upgrade still emits a tombstone
+  /// rather than hard-deleting a record that may already live on GitHub.
+  /// Newly inserted rows after v4 start with `synced_at = NULL`.
+  Future<void> _migrateToV4SyncedAt(Database db) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final tableRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    final tables = {for (final r in tableRows) r['name'] as String};
+
+    Future<bool> addSyncedAtColumnIfMissing(String table) async {
+      if (!tables.contains(table)) return false;
+      final cols = await db.rawQuery("PRAGMA table_info('$table')");
+      final hasCol = cols.any((c) => c['name'] == 'synced_at');
+      if (!hasCol) {
+        await db.execute('ALTER TABLE $table ADD COLUMN synced_at TEXT;');
+        return true;
+      }
+      return false;
+    }
+
+    final addedFoods = await addSyncedAtColumnIfMissing('foods');
+    if (addedFoods) {
+      await db.rawUpdate(
+        "UPDATE foods SET synced_at = COALESCE(updated_at, ?) "
+        "WHERE source != ? AND synced_at IS NULL",
+        [nowIso, FoodSource.taco.key],
+      );
+    }
+
+    final addedLogs = await addSyncedAtColumnIfMissing('meal_logs');
+    if (addedLogs) {
+      await db.rawUpdate(
+        'UPDATE meal_logs SET synced_at = COALESCE(updated_at, ?) '
+        'WHERE synced_at IS NULL',
+        [nowIso],
+      );
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -162,8 +242,11 @@ class AppDatabase {
         default_serving_label TEXT,
         aliases TEXT,
         normalized_search TEXT NOT NULL,
+        recipe_yield_g REAL,
+        recipe_ingredients_json TEXT,
         updated_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        synced_at TEXT
       );
     ''');
 
@@ -185,18 +268,8 @@ class AppDatabase {
         notes TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        deleted_at TEXT
-      );
-    ''');
-
-    await db.execute('''
-      CREATE TABLE saved_meals (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        default_meal_type TEXT NOT NULL,
-        items_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        synced_at TEXT
       );
     ''');
 
