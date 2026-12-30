@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'package:nutricut/core/utils/text_normalizer.dart';
+import 'package:nutricut/domain/entities/recipe_ingredient.dart';
 
 enum FoodSource {
   taco('taco', 'TACO'),
@@ -19,6 +21,8 @@ enum FoodSource {
 }
 
 /// Represents a nutritional food definition normalized per 100g/100ml.
+/// Recipes are materialized directly as enriched `FoodItem` records in
+/// `custom_foods` with non-empty [recipeIngredients] and positive [recipeYieldG].
 class FoodItem {
   final String id;
   final String name;
@@ -34,6 +38,8 @@ class FoodItem {
   final double defaultServingG;
   final String? defaultServingLabel;
   final String? aliases;
+  final double? recipeYieldG;
+  final List<RecipeIngredient>? recipeIngredients;
   final DateTime updatedAt;
   final DateTime? deletedAt;
   final DateTime? syncedAt;
@@ -53,6 +59,8 @@ class FoodItem {
     this.defaultServingG = 100,
     this.defaultServingLabel,
     this.aliases,
+    this.recipeYieldG,
+    this.recipeIngredients,
     required this.updatedAt,
     this.deletedAt,
     this.syncedAt,
@@ -60,6 +68,10 @@ class FoodItem {
 
   bool get isDeleted => deletedAt != null;
   bool get isCustomSyncable => source != FoodSource.taco;
+  bool get isRecipe =>
+      recipeIngredients != null &&
+      recipeIngredients!.isNotEmpty &&
+      (recipeYieldG ?? 0) > 0;
 
   String get displayName =>
       (brand != null && brand!.trim().isNotEmpty) ? '$name ($brand)' : name;
@@ -98,6 +110,10 @@ class FoodItem {
     double? defaultServingG,
     String? defaultServingLabel,
     String? aliases,
+    double? recipeYieldG,
+    bool clearRecipeYieldG = false,
+    List<RecipeIngredient>? recipeIngredients,
+    bool clearRecipeIngredients = false,
     DateTime? updatedAt,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
@@ -119,10 +135,61 @@ class FoodItem {
       defaultServingG: defaultServingG ?? this.defaultServingG,
       defaultServingLabel: defaultServingLabel ?? this.defaultServingLabel,
       aliases: aliases ?? this.aliases,
+      recipeYieldG: clearRecipeYieldG
+          ? null
+          : (recipeYieldG ?? this.recipeYieldG),
+      recipeIngredients: clearRecipeIngredients
+          ? null
+          : (recipeIngredients ?? this.recipeIngredients),
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
       syncedAt: clearSyncedAt ? null : (syncedAt ?? this.syncedAt),
     );
+  }
+
+  static double? _parseNullablePositiveDouble(dynamic raw) {
+    if (raw == null) return null;
+    double? parsed;
+    if (raw is num) {
+      parsed = raw.toDouble();
+    } else if (raw is String) {
+      parsed = double.tryParse(raw.replaceAll(',', '.').trim());
+    }
+    if (parsed == null || !parsed.isFinite || parsed <= 0) return null;
+    return parsed;
+  }
+
+  static List<RecipeIngredient>? _parseRecipeIngredients(dynamic raw) {
+    if (raw == null) return null;
+    List<dynamic>? list;
+    if (raw is List) {
+      list = raw;
+    } else if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) list = decoded;
+      } catch (_) {
+        return null;
+      }
+    }
+    if (list == null || list.isEmpty) return null;
+    final items = <RecipeIngredient>[];
+    for (final entry in list) {
+      if (entry is Map<String, dynamic>) {
+        final ing = RecipeIngredient.fromJson(entry);
+        if (ing.name.isNotEmpty && ing.grams > 0) {
+          items.add(ing);
+        }
+      } else if (entry is Map) {
+        final ing = RecipeIngredient.fromJson(
+          Map<String, dynamic>.from(entry),
+        );
+        if (ing.name.isNotEmpty && ing.grams > 0) {
+          items.add(ing);
+        }
+      }
+    }
+    return items.isEmpty ? null : List.unmodifiable(items);
   }
 
   Map<String, dynamic> toDbMap() => {
@@ -141,6 +208,12 @@ class FoodItem {
         'default_serving_label': defaultServingLabel,
         'aliases': aliases,
         'normalized_search': normalizedSearchIndex,
+        'recipe_yield_g': isRecipe ? recipeYieldG : null,
+        'recipe_ingredients_json': isRecipe
+            ? jsonEncode(
+                recipeIngredients!.map((e) => e.toJson()).toList(),
+              )
+            : null,
         'updated_at': updatedAt.toUtc().toIso8601String(),
         'deleted_at': deletedAt?.toUtc().toIso8601String(),
         'synced_at': syncedAt?.toUtc().toIso8601String(),
@@ -161,6 +234,10 @@ class FoodItem {
         defaultServingG: ((map['default_serving_g'] as num?) ?? 100).toDouble(),
         defaultServingLabel: map['default_serving_label'] as String?,
         aliases: map['aliases'] as String?,
+        recipeYieldG: _parseNullablePositiveDouble(map['recipe_yield_g']),
+        recipeIngredients: _parseRecipeIngredients(
+          map['recipe_ingredients'] ?? map['recipe_ingredients_json'],
+        ),
         updatedAt: DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         deletedAt: map['deleted_at'] != null
@@ -186,6 +263,10 @@ class FoodItem {
         'default_serving_g': defaultServingG,
         'default_serving_label': defaultServingLabel,
         'aliases': aliases,
+        if (isRecipe) 'recipe_yield_g': recipeYieldG,
+        if (isRecipe)
+          'recipe_ingredients':
+              recipeIngredients!.map((e) => e.toJson()).toList(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
         if (deletedAt != null) 'deleted_at': deletedAt!.toUtc().toIso8601String(),
       };

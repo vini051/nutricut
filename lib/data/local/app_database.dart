@@ -146,6 +146,32 @@ class AppDatabase {
     if (oldVersion < 4) {
       await _migrateToV4SyncedAt(db);
     }
+
+    if (oldVersion < 5) {
+      await _migrateToV5Recipes(db);
+    }
+  }
+
+  /// Idempotent v5 migration: adds nullable `recipe_yield_g REAL` and
+  /// `recipe_ingredients_json TEXT` to `foods` so materialized recipes live
+  /// directly inside `foods` / `custom_foods.json` with zero parallel tables.
+  Future<void> _migrateToV5Recipes(Database db) async {
+    final tableRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'foods'",
+    );
+    if (tableRows.isEmpty) return;
+
+    final cols = await db.rawQuery("PRAGMA table_info('foods')");
+    final existingCols = {for (final c in cols) c['name'] as String};
+
+    if (!existingCols.contains('recipe_yield_g')) {
+      await db.execute('ALTER TABLE foods ADD COLUMN recipe_yield_g REAL;');
+    }
+    if (!existingCols.contains('recipe_ingredients_json')) {
+      await db.execute(
+        'ALTER TABLE foods ADD COLUMN recipe_ingredients_json TEXT;',
+      );
+    }
   }
 
   /// Idempotent v4 migration: adds nullable `synced_at TEXT` to `foods`,
@@ -220,6 +246,8 @@ class AppDatabase {
         default_serving_label TEXT,
         aliases TEXT,
         normalized_search TEXT NOT NULL,
+        recipe_yield_g REAL,
+        recipe_ingredients_json TEXT,
         updated_at TEXT NOT NULL,
         deleted_at TEXT,
         synced_at TEXT
