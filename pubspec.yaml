@@ -39,6 +39,7 @@ dependencies:
   # Domain utilities
   uuid: ^4.7.0
   intl: ^0.20.3
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   flutter_test:

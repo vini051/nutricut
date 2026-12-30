@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
 import 'package:nutricut/core/errors/app_exception.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
@@ -100,6 +101,33 @@ final githubSyncServiceProvider = Provider<GitHubSyncService>(
     settingsRepo: ref.watch(settingsRepositoryProvider),
   ),
 );
+
+/// Formats the app version from platform package metadata (populated from
+/// `pubspec.yaml` and CI `--build-name`/`--build-number`) as `v1.x.x`
+/// (appending `· build N` when a build number is present for traceability).
+String formatAppVersion(String version, {String? buildNumber}) {
+  final cleanVersion = version.trim();
+  if (cleanVersion.isEmpty) return '';
+  final normalized =
+      cleanVersion.startsWith('v') ? cleanVersion : 'v$cleanVersion';
+  final cleanBuild = buildNumber?.trim() ?? '';
+  if (cleanBuild.isNotEmpty) {
+    return '$normalized · build $cleanBuild';
+  }
+  return normalized;
+}
+
+/// Single source of truth for the installed app version at runtime, sourced
+/// directly from platform metadata generated from `pubspec.yaml` (and CI
+/// `--build-name` / `--build-number`).
+final appVersionProvider = FutureProvider<String>((ref) async {
+  try {
+    final info = await PackageInfo.fromPlatform();
+    return formatAppVersion(info.version, buildNumber: info.buildNumber);
+  } catch (_) {
+    return '';
+  }
+});
 
 // -----------------------------------------------------------------------------
 // Credentials Presence Snapshot (Never exposes raw keys into widgets directly)

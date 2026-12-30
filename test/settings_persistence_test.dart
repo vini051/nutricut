@@ -148,6 +148,7 @@ void main() {
             settingsRepositoryProvider.overrideWithValue(persistentRepo),
             secureStorageProvider.overrideWithValue(fakeStorage),
             syncControllerProvider.overrideWith(_NoOpSyncController.new),
+            appVersionProvider.overrideWith((_) async => 'v1.1.0 · build 42'),
           ],
           child: MaterialApp(
             theme: AppTheme.darkTheme(),
@@ -188,6 +189,13 @@ void main() {
       await tester.enterText(branchFinder, 'production');
       await tester.pumpAndSettle();
 
+      // Verify discrete app version footer at bottom of SettingsScreen
+      final versionFinder = find.byKey(const Key('settings_app_version_text'));
+      await tester.scrollUntilVisible(versionFinder, 300, scrollable: listView);
+      await tester.pumpAndSettle();
+      expect(versionFinder, findsOneWidget);
+      expect(find.text('NutriCut v1.1.0 · build 42'), findsOneWidget);
+
       // Tap Salvar and verify concise SnackBar text
       await tester.tap(find.text('Salvar'));
       await tester.pumpAndSettle();
@@ -204,6 +212,7 @@ void main() {
             settingsRepositoryProvider.overrideWithValue(persistentRepo),
             secureStorageProvider.overrideWithValue(fakeStorage),
             syncControllerProvider.overrideWith(_NoOpSyncController.new),
+            appVersionProvider.overrideWith((_) async => 'v1.1.0 · build 42'),
           ],
           child: MaterialApp(
             theme: AppTheme.darkTheme(),
@@ -247,4 +256,11 @@ void main() {
       expect(branchField.controller?.text, 'production');
     },
   );
+
+  test('formatAppVersion normalizes version into v1.x.x with optional build number', () {
+    expect(formatAppVersion('1.1.0'), 'v1.1.0');
+    expect(formatAppVersion('1.1.0', buildNumber: '42'), 'v1.1.0 · build 42');
+    expect(formatAppVersion('v1.2.3', buildNumber: ' '), 'v1.2.3');
+    expect(formatAppVersion('   '), '');
+  });
 }

@@ -261,6 +261,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final scheme = Theme.of(context).colorScheme;
     final syncState = ref.watch(syncControllerProvider);
     final debugLogStore = ref.watch(geminiDebugLogStoreProvider);
+    final appVersion = ref.watch(appVersionProvider).value;
 
     if (!_loaded) {
       return Scaffold(
@@ -677,6 +678,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
           ),
+
+          // 5. APP VERSION FOOTER (Single source of truth via PackageInfo)
+          if (appVersion != null && appVersion.isNotEmpty) ...[
+            const SizedBox(height: 24),
+            Center(
+              child: Text(
+                '${AppConstants.appName} $appVersion',
+                key: const Key('settings_app_version_text'),
+                style: AppTheme.tabular(
+                  TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
