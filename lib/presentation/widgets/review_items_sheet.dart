@@ -7,6 +7,7 @@ import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
+import 'package:nutricut/presentation/widgets/food_source_badge.dart';
 
 typedef LocalFoodSearchFn = Future<List<FoodItem>> Function(String query);
 
@@ -751,24 +752,94 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                       if (!widget.isEditingExisting)
                         Padding(
                           padding: const EdgeInsets.only(top: 2, bottom: 4),
-                          child: OutlinedButton.icon(
-                            key: const Key('review_add_from_base_button'),
-                            onPressed: _addItemFromBase,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppTheme.emerald,
-                              side: BorderSide(
-                                color: AppTheme.emerald.withValues(alpha: 0.45),
+                          child: Row(
+                            key: const Key('review_scrollable_actions_row'),
+                            children: [
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  key: const Key('review_add_from_base_button'),
+                                  onPressed: _addItemFromBase,
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: AppTheme.emerald,
+                                    side: BorderSide(
+                                      color: AppTheme.emerald.withValues(
+                                        alpha: 0.45,
+                                      ),
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 11,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(14),
+                                    ),
+                                  ),
+                                  icon: const Icon(Icons.add_rounded, size: 17),
+                                  label: const Text(
+                                    'Adicionar da base',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
                               ),
-                              padding: const EdgeInsets.symmetric(vertical: 11),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                            ),
-                            icon: const Icon(Icons.add_rounded, size: 18),
-                            label: const Text(
-                              'Adicionar da base',
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
+                              if (activeItems.length >= 2) ...[
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    key: const Key(
+                                      'review_group_as_recipe_button',
+                                    ),
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: AppTheme.violetFiber,
+                                      side: BorderSide(
+                                        color: AppTheme.violetFiber.withValues(
+                                          alpha: 0.5,
+                                        ),
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 11,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                    ),
+                                    onPressed: _isSubmitting
+                                        ? null
+                                        : () async {
+                                            setState(
+                                              () => _isSubmitting = true,
+                                            );
+                                            await AppHaptics.selection();
+                                            if (!context.mounted) return;
+                                            Navigator.of(context).pop(
+                                              ReviewConfirmResult(
+                                                items: activeItems,
+                                                mealType: _selectedMealType,
+                                                saveCustomFoods: false,
+                                                groupAsRecipeRequested: true,
+                                              ),
+                                            );
+                                          },
+                                    icon: const Icon(
+                                      Icons.menu_book_rounded,
+                                      size: 16,
+                                    ),
+                                    label: const Text(
+                                      'Agrupar como Receita',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                     ],
@@ -776,8 +847,9 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                 ),
               ),
 
-              // Sticky Totals & Confirm / Catalog-Only CTA Footer
+              // Decluttered Sticky Footer: Total + optional Só salvar na base (N) + Confirmar e Registrar
               Container(
+                key: const Key('review_sticky_footer'),
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerLow,
@@ -815,116 +887,53 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     ),
                     const SizedBox(height: 8),
                     if (!widget.isEditingExisting &&
-                        (catalogItemsToSave.isNotEmpty ||
-                            activeItems.length >= 2)) ...[
-                      Row(
-                        children: [
-                          if (catalogItemsToSave.isNotEmpty)
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                key: const Key(
-                                  'review_save_catalog_only_button',
-                                ),
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: AppTheme.emerald,
-                                  side: BorderSide(
-                                    color: AppTheme.emerald.withValues(
-                                      alpha: 0.55,
-                                    ),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
-                                  ),
-                                  visualDensity: VisualDensity.compact,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                ),
-                                onPressed: _isSubmitting
-                                    ? null
-                                    : () async {
-                                        setState(() => _isSubmitting = true);
-                                        await AppHaptics.confirm();
-                                        if (!context.mounted) return;
-                                        Navigator.of(context).pop(
-                                          ReviewConfirmResult(
-                                            items: catalogItemsToSave,
-                                            mealType: _selectedMealType,
-                                            saveCustomFoods: true,
-                                            saveToCatalogOnly: true,
-                                          ),
-                                        );
-                                      },
-                                icon: const Icon(
-                                  Icons.bookmark_add_outlined,
-                                  size: 16,
-                                ),
-                                label: Text(
-                                  'Só salvar na base (${catalogItemsToSave.length})',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                        catalogItemsToSave.isNotEmpty) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          key: const Key('review_save_catalog_only_button'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppTheme.emerald,
+                            side: BorderSide(
+                              color: AppTheme.emerald.withValues(alpha: 0.55),
                             ),
-                          if (catalogItemsToSave.isNotEmpty &&
-                              activeItems.length >= 2)
-                            const SizedBox(width: 8),
-                          if (activeItems.length >= 2)
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                key: const Key(
-                                  'review_group_as_recipe_button',
-                                ),
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: AppTheme.violetFiber,
-                                  side: BorderSide(
-                                    color: AppTheme.violetFiber.withValues(
-                                      alpha: 0.55,
-                                    ),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 8,
-                                  ),
-                                  visualDensity: VisualDensity.compact,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                ),
-                                onPressed: _isSubmitting
-                                    ? null
-                                    : () async {
-                                        setState(() => _isSubmitting = true);
-                                        await AppHaptics.selection();
-                                        if (!context.mounted) return;
-                                        Navigator.of(context).pop(
-                                          ReviewConfirmResult(
-                                            items: activeItems,
-                                            mealType: _selectedMealType,
-                                            saveCustomFoods: false,
-                                            groupAsRecipeRequested: true,
-                                          ),
-                                        );
-                                      },
-                                icon: const Icon(
-                                  Icons.menu_book_rounded,
-                                  size: 16,
-                                ),
-                                label: const Text(
-                                  'Agrupar como Receita',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
                             ),
-                        ],
+                            visualDensity: VisualDensity.compact,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          onPressed: _isSubmitting
+                              ? null
+                              : () async {
+                                  setState(() => _isSubmitting = true);
+                                  await AppHaptics.confirm();
+                                  if (!context.mounted) return;
+                                  Navigator.of(context).pop(
+                                    ReviewConfirmResult(
+                                      items: catalogItemsToSave,
+                                      mealType: _selectedMealType,
+                                      saveCustomFoods: true,
+                                      saveToCatalogOnly: true,
+                                    ),
+                                  );
+                                },
+                          icon: const Icon(
+                            Icons.bookmark_add_outlined,
+                            size: 16,
+                          ),
+                          label: Text(
+                            'Só salvar na base (${catalogItemsToSave.length})',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
                       ),
                       const SizedBox(height: 6),
                     ],
@@ -1581,6 +1590,8 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                             key: Key('swap_alt_${alt.id}'),
                             name: alt.name,
                             source: alt.source,
+                            portionMeta: alt.defaultServingLabel ??
+                                '${alt.defaultServingG.round()}g',
                             kcalPer100g: alt.kcalPer100g,
                             proteinPer100g: alt.proteinPer100g,
                             carbsPer100g: alt.carbsPer100g,
@@ -1611,7 +1622,7 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                         decoration: InputDecoration(
                           isDense: true,
                           prefixIcon: const Icon(Icons.search_rounded, size: 19),
-                          hintText: 'Buscar na TACO ou Meus Alimentos...',
+                          hintText: 'Buscar na TACO, Meus ou Receitas...',
                           suffixIcon: _query.isNotEmpty
                               ? IconButton(
                                   icon: const Icon(Icons.clear_rounded, size: 18),
@@ -1647,12 +1658,21 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
                           final alt = NutritionAlternative.fromFoodItem(food);
                           final isSelected =
                               current?.foodId != null && current!.foodId == food.id;
+                          final portionMeta = (food.isRecipe &&
+                                  food.recipeYieldG != null)
+                              ? '${food.recipeYieldG!.round()}g (porção ${food.defaultServingG.round()}g)'
+                              : (food.defaultServingLabel != null &&
+                                      food.defaultServingLabel!.trim().isNotEmpty
+                                  ? food.defaultServingLabel!.trim()
+                                  : '${food.defaultServingG.round()}g');
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: _SwapOptionTile(
                               key: Key('swap_local_${food.id}'),
                               name: food.displayName,
                               source: alt.source,
+                              isRecipe: food.isRecipe,
+                              portionMeta: portionMeta,
                               kcalPer100g: food.kcalPer100g,
                               proteinPer100g: food.proteinPer100g,
                               carbsPer100g: food.carbsPer100g,
@@ -1677,6 +1697,8 @@ class _FoodSwapBottomSheetState extends State<_FoodSwapBottomSheet> {
 class _SwapOptionTile extends StatelessWidget {
   final String name;
   final NutritionDataSource source;
+  final bool isRecipe;
+  final String portionMeta;
   final double kcalPer100g;
   final double proteinPer100g;
   final double carbsPer100g;
@@ -1688,6 +1710,8 @@ class _SwapOptionTile extends StatelessWidget {
     super.key,
     required this.name,
     required this.source,
+    this.isRecipe = false,
+    this.portionMeta = '100g',
     required this.kcalPer100g,
     required this.proteinPer100g,
     required this.carbsPer100g,
@@ -1708,7 +1732,7 @@ class _SwapOptionTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
@@ -1722,33 +1746,56 @@ class _SwapOptionTile extends StatelessWidget {
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                    // Line 1: Full title without competing badges
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                        height: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    // Line 2: Fixed source badge + portion/yield
+                    Row(
                       children: [
-                        Text(
-                          name,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
-                          ),
+                        FoodSourceBadge.fromNutritionSource(
+                          source,
+                          isRecipe: isRecipe,
                         ),
-                        _NutritionSourceBadge(
-                          source: source,
-                          includeKey: false,
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '• $portionMeta',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.tabular(
+                              TextStyle(
+                                fontSize: 11,
+                                color: scheme.onSurfaceVariant,
+                                height: 1.15,
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 4),
+                    // Line 3: Compact per-100g macros
                     Text(
-                      'P ${proteinPer100g.toStringAsFixed(1)}g • C ${carbsPer100g.toStringAsFixed(1)}g • G ${fatPer100g.toStringAsFixed(1)}g',
+                      'Por 100g: ${proteinPer100g.toStringAsFixed(1)}g P • ${carbsPer100g.toStringAsFixed(1)}g C • ${fatPer100g.toStringAsFixed(1)}g G',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: AppTheme.tabular(
                         TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 12,
                           color: scheme.onSurfaceVariant,
+                          height: 1.15,
                         ),
                       ),
                     ),
@@ -1758,6 +1805,7 @@ class _SwapOptionTile extends StatelessWidget {
               const SizedBox(width: 8),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     '${kcalPer100g.round()}',
@@ -1766,6 +1814,7 @@ class _SwapOptionTile extends StatelessWidget {
                         fontSize: 15,
                         fontWeight: FontWeight.w800,
                         color: isCurrent ? AppTheme.emerald : scheme.onSurface,
+                        height: 1.1,
                       ),
                     ),
                   ),
@@ -2113,19 +2162,19 @@ class _NutritionSourceBadge extends StatelessWidget {
 
     switch (source) {
       case NutritionDataSource.custom:
-        accent = isDark ? const Color(0xFF818CF8) : const Color(0xFF4F46E5);
+        accent = isDark ? FoodBadgeStyle.customColor : const Color(0xFF0284C7);
         icon = Icons.person_outline_rounded;
       case NutritionDataSource.taco:
-        accent = isDark ? AppTheme.emerald : AppTheme.emeraldDark;
-        icon = Icons.verified_outlined;
+        accent = isDark ? FoodBadgeStyle.tacoColor : AppTheme.emeraldDark;
+        icon = Icons.verified_rounded;
       case NutritionDataSource.openFoodFacts:
-        accent = isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0D9488);
+        accent = isDark ? FoodBadgeStyle.externalCyan : const Color(0xFF0891B2);
         icon = Icons.qr_code_2_rounded;
       case NutritionDataSource.webSearch:
-        accent = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+        accent = isDark ? FoodBadgeStyle.externalCyan : const Color(0xFF0891B2);
         icon = Icons.public_rounded;
       case NutritionDataSource.aiEstimate:
-        accent = isDark ? AppTheme.amber : const Color(0xFFD97706);
+        accent = isDark ? FoodBadgeStyle.aiAmber : const Color(0xFFD97706);
         icon = Icons.auto_awesome_outlined;
     }
 

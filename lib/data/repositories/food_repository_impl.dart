@@ -41,8 +41,26 @@ class FoodRepositoryImpl implements FoodRepository {
         return " AND ${prefix}source = 'taco'";
       case FoodSourceFilter.custom:
         return " AND ${prefix}source != 'taco'";
+      case FoodSourceFilter.customSimple:
+        return " AND ${prefix}source != 'taco' "
+            "AND (${prefix}recipe_ingredients_json IS NULL "
+            "OR ${prefix}recipe_ingredients_json = '' "
+            "OR ${prefix}recipe_ingredients_json = '[]' "
+            "OR ${prefix}recipe_yield_g IS NULL "
+            "OR ${prefix}recipe_yield_g <= 0)";
+      case FoodSourceFilter.recipes:
+        return " AND ${prefix}source != 'taco' "
+            "AND ${prefix}recipe_ingredients_json IS NOT NULL "
+            "AND ${prefix}recipe_ingredients_json != '' "
+            "AND ${prefix}recipe_ingredients_json != '[]' "
+            "AND ${prefix}recipe_yield_g > 0";
     }
   }
+
+  bool _isNewestFirstEmptyFilter(FoodSourceFilter filter) =>
+      filter == FoodSourceFilter.custom ||
+      filter == FoodSourceFilter.customSimple ||
+      filter == FoodSourceFilter.recipes;
 
   @override
   Future<List<FoodItem>> searchFoods(
@@ -91,7 +109,7 @@ class FoodRepositoryImpl implements FoodRepository {
     final filterSql = _sourceFilterClause(filter);
 
     if (profile.normalizedQuery.isEmpty) {
-      if (filter == FoodSourceFilter.custom) {
+      if (_isNewestFirstEmptyFilter(filter)) {
         final rows = await db.rawQuery(
           '''
           SELECT * FROM foods
@@ -151,12 +169,7 @@ class FoodRepositoryImpl implements FoodRepository {
     final candidatesById = <String, FoodItem>{};
 
     // Pass 1: Strict AND across primary food tokens (highest precision).
-    final andClauses = <String>['deleted_at IS NULL'];
-    if (filter == FoodSourceFilter.taco) {
-      andClauses.add("source = 'taco'");
-    } else if (filter == FoodSourceFilter.custom) {
-      andClauses.add("source != 'taco'");
-    }
+    final andClauses = <String>['deleted_at IS NULL$filterSql'];
     final andArgs = <Object?>[];
     for (final token in sqlTokens) {
       andClauses.add('normalized_search LIKE ?');

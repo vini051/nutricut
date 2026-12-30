@@ -7,44 +7,46 @@ import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/app_snackbar.dart';
 import 'package:nutricut/core/utils/date_utils.dart';
 import 'package:nutricut/core/utils/haptics.dart';
+import 'package:nutricut/core/utils/permission_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
-import 'package:nutricut/domain/entities/saved_meal.dart';
 import 'package:nutricut/domain/repositories/food_repository.dart';
 import 'package:nutricut/presentation/providers/app_providers.dart';
 import 'package:nutricut/presentation/utils/gemini_preflight_guard.dart';
 import 'package:nutricut/presentation/widgets/ai_processing_overlay.dart';
+import 'package:nutricut/presentation/widgets/audio_recording_sheet.dart';
+import 'package:nutricut/presentation/widgets/food_source_badge.dart';
 import 'package:nutricut/presentation/widgets/nutrition_label_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 
-/// Manual Search & Favorites screen:
-/// - Tab 1: Instant debounced accent-insensitive SQLite search (TACO + Custom foods)
-///   with quick `Todos / TACO / Meus` filter, recently-logged prioritization when
-///   empty, pure lexical relevance ranking when typed, CRUD (Edit/Delete with
-///   tombstones) on custom foods, and resilient Gemini free-text estimation.
-/// - Tab 2: "Pratos Favoritos" for 1-tap meal logging
+/// Compact single-page Manual Search & Catalog screen (zero TabBar):
+/// - Search input directly under AppBar (`"Buscar na TACO, Meus ou Receitas..."`)
+/// - Single horizontal row of 4 mutually exclusive chips: `Todos | TACO | Meus | Receitas`
+/// - Compact 3-line cards with fixed semantic source badge taxonomy
+/// - CRUD (Edit/Delete with tombstones) + resilient Gemini free-text estimation
+///   and audio-first recipe dictation CTA when `Receitas` is empty.
 class ManualSearchScreen extends ConsumerStatefulWidget {
   final MealType? defaultMealType;
-  final int initialTabIndex;
+  final FoodSourceFilter initialFilter;
 
   const ManualSearchScreen({
     super.key,
     this.defaultMealType,
-    this.initialTabIndex = 0,
+    this.initialFilter = FoodSourceFilter.all,
   });
 
   static Future<void> open(
     BuildContext context, {
     MealType? defaultMealType,
-    int initialTabIndex = 0,
+    FoodSourceFilter initialFilter = FoodSourceFilter.all,
   }) {
     return Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ManualSearchScreen(
           defaultMealType: defaultMealType,
-          initialTabIndex: initialTabIndex,
+          initialFilter: initialFilter,
         ),
       ),
     );
@@ -54,16 +56,15 @@ class ManualSearchScreen extends ConsumerStatefulWidget {
   ConsumerState<ManualSearchScreen> createState() => _ManualSearchScreenState();
 }
 
-class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
-    with SingleTickerProviderStateMixin {
-  late final TabController _tabController;
+class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   Timer? _debounce;
   List<FoodItem> _results = const [];
   Set<String> _recentIds = const {};
-  FoodSourceFilter _sourceFilter = FoodSourceFilter.all;
+  late FoodSourceFilter _sourceFilter;
   bool _loading = true;
   bool _isEstimatingAi = false;
+  bool _isDictatingRecipe = false;
   String? _failedAiQuery;
   String? _failedAiError;
   String _query = '';
@@ -71,18 +72,15 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(
-      length: 2,
-      vsync: this,
-      initialIndex: widget.initialTabIndex.clamp(0, 1),
-    );
+    _sourceFilter = widget.initialFilter == FoodSourceFilter.custom
+        ? FoodSourceFilter.customSimple
+        : widget.initialFilter;
     _runSearch('');
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
-    _tabController.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -108,6 +106,10 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     _runSearch(_query);
   }
 
+  bool get _isNewestFirstFilter =>
+      _sourceFilter == FoodSourceFilter.customSimple ||
+      _sourceFilter == FoodSourceFilter.recipes;
+
   Future<void> _runSearch(String query) async {
     if (mounted) setState(() => _loading = true);
     final foodRepo = ref.read(foodRepositoryProvider);
@@ -116,7 +118,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
       filter: _sourceFilter,
     );
     Set<String> recentIds = const {};
-    if (query.trim().isEmpty && _sourceFilter != FoodSourceFilter.custom) {
+    if (query.trim().isEmpty && !_isNewestFirstFilter) {
       final recent = await foodRepo.getRecentlyLoggedFoods(
         limit: 12,
         filter: _sourceFilter,
@@ -333,6 +335,107 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     }
   }
 
+  Future<void> _dictateRecipeFromEmptyState() async {
+    if (_isDictatingRecipe) return;
+    setState(() => _isDictatingRecipe = true);
+    try {
+      final hasKey = await ensureGeminiApiKeyConfigured(
+        context,
+        ref,
+        featureLabel: 'ditar receitas por voz',
+      );
+      if (!hasKey || !mounted) return;
+
+      final granted = await PermissionService.ensureMicrophonePermission(
+        context,
+      );
+      if (!granted || !mounted) return;
+
+      final audio = await AudioRecordingSheet.show(
+        context,
+        initialMode: PendingAiTargetMode.recipe,
+        showModeSelector: false,
+      );
+      if (audio == null || !mounted) return;
+
+      final settings = await ref.read(settingsProvider.future);
+      if (!mounted) return;
+
+      unawaited(
+        AiProcessingDialog.show(
+          context,
+          title: 'Analisando sua receita...',
+          subtitle:
+              'Extraindo ingredientes, rendimento e macros via ${settings.geminiModel}',
+        ),
+      );
+
+      try {
+        final parsed = await ref
+            .read(geminiServiceProvider)
+            .parseRecipeFromAudio(
+              audioBytes: audio.bytes,
+              mimeType: audio.mimeType,
+              model: settings.geminiModel,
+            );
+        ref.read(pendingAiInputProvider.notifier).clear();
+        if (!mounted) return;
+        Navigator.of(context, rootNavigator: true).pop();
+
+        final res = await RecipeEditorSheet.show(
+          context,
+          initialAiResult: parsed,
+          initialMealType: _effectiveMealType,
+        );
+        if (res != null && mounted) {
+          await _persistRecipeEditorResult(res);
+        }
+      } catch (e) {
+        final isDomainValidation =
+            e is AppException && e.type == AppErrorType.validation;
+        if (!isDomainValidation) {
+          ref.read(pendingAiInputProvider.notifier).preserve(
+                PendingAiInput(
+                  kind: PendingAiInputKind.audio,
+                  targetMode: PendingAiTargetMode.recipe,
+                  bytes: audio.bytes,
+                  mimeType: audio.mimeType,
+                  audioDuration: audio.duration,
+                  errorMessage: e is AppException ? e.message : e.toString(),
+                  failedAt: DateTime.now(),
+                ),
+              );
+        }
+        if (mounted) {
+          Navigator.of(context, rootNavigator: true).pop();
+          final msg = e is AppException && e.details != null
+              ? '${e.message} ${e.details}'
+              : e.toString();
+          if (isDomainValidation) {
+            AppSnackBar.showWarning(context, msg);
+          } else {
+            AppSnackBar.showError(context, msg);
+          }
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isDictatingRecipe = false);
+      } else {
+        _isDictatingRecipe = false;
+      }
+    }
+  }
+
+  Future<void> _openCreateRecipeSheet() async {
+    final res = await RecipeEditorSheet.show(
+      context,
+      initialMealType: _effectiveMealType,
+    );
+    if (res == null || !mounted) return;
+    await _persistRecipeEditorResult(res);
+  }
+
   Future<void> _createCustomFood() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -426,12 +529,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     if (choice == null || !mounted) return;
 
     if (choice == 'recipe') {
-      final res = await RecipeEditorSheet.show(
-        context,
-        initialMealType: _effectiveMealType,
-      );
-      if (res == null || !mounted) return;
-      await _persistRecipeEditorResult(res);
+      await _openCreateRecipeSheet();
       return;
     }
 
@@ -479,7 +577,11 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Excluir alimento personalizado?'),
+        title: Text(
+          food.isRecipe
+              ? 'Excluir receita?'
+              : 'Excluir alimento personalizado?',
+        ),
         content: Text(
           'Remover "${food.displayName}" da sua base pessoal?\n\n'
           'Os registros antigos no diário permanecem preservados e a exclusão será sincronizada com o GitHub.',
@@ -513,26 +615,9 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
     }
   }
 
-  Future<void> _quickLogFavorite(SavedMeal meal) async {
-    await AppHaptics.confirm();
-    if (!mounted) return;
-    final targetMeal = widget.defaultMealType ?? meal.defaultMealType;
-    await ref
-        .read(dailyLogsProvider.notifier)
-        .logSavedMeal(meal, overrideMealType: targetMeal);
-    if (mounted) {
-      AppSnackBar.show(
-        context,
-        '"${meal.name}" adicionado em ${targetMeal.label} (${meal.totalKcal.round()} kcal)',
-      );
-      Navigator.of(context).pop();
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final savedMealsAsync = ref.watch(savedMealsProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -544,383 +629,314 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen>
             label: const Text('Novo'),
           ),
         ],
-        bottom: TabBar(
-          controller: _tabController,
-          tabs: const [
-            Tab(text: 'Base TACO & Meus'),
-            Tab(text: 'Pratos Favoritos'),
-          ],
-        ),
       ),
-      body: TabBarView(
-        controller: _tabController,
+      body: Column(
         children: [
-          // TAB 1: Debounced Local Search + Filter + CRUD + Gemini Fallback
-          Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-                child: TextField(
-                  key: const Key('manual_search_field'),
-                  controller: _searchCtrl,
-                  autofocus: widget.initialTabIndex == 0,
-                  textInputAction: TextInputAction.search,
-                  onChanged: _onSearchChanged,
-                  decoration: InputDecoration(
-                    prefixIcon: const Icon(Icons.search_rounded),
-                    hintText: 'Buscar na Tabela TACO ou descrever para IA...',
-                    suffixIcon: _query.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear_rounded),
-                            onPressed: () {
-                              _searchCtrl.clear();
-                              _onSearchChanged('');
-                            },
-                          )
-                        : null,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: TextField(
+              key: const Key('manual_search_field'),
+              controller: _searchCtrl,
+              autofocus: widget.initialFilter == FoodSourceFilter.all,
+              textInputAction: TextInputAction.search,
+              onChanged: _onSearchChanged,
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search_rounded),
+                hintText: 'Buscar na TACO, Meus ou Receitas...',
+                suffixIcon: _query.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.clear_rounded),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          _onSearchChanged('');
+                        },
+                      )
+                    : null,
+              ),
+            ),
+          ),
+
+          // Single horizontal row of 4 mutually exclusive chips: Todos | TACO | Meus | Receitas
+          SizedBox(
+            height: 40,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                _SourceFilterChip(
+                  key: const Key('search_filter_all'),
+                  label: 'Todos',
+                  selected: _sourceFilter == FoodSourceFilter.all,
+                  onTap: () => _onFilterChanged(FoodSourceFilter.all),
+                ),
+                const SizedBox(width: 8),
+                _SourceFilterChip(
+                  key: const Key('search_filter_taco'),
+                  label: 'TACO',
+                  selected: _sourceFilter == FoodSourceFilter.taco,
+                  onTap: () => _onFilterChanged(FoodSourceFilter.taco),
+                ),
+                const SizedBox(width: 8),
+                _SourceFilterChip(
+                  key: const Key('search_filter_custom'),
+                  label: 'Meus',
+                  selected: _sourceFilter == FoodSourceFilter.customSimple,
+                  onTap: () => _onFilterChanged(FoodSourceFilter.customSimple),
+                ),
+                const SizedBox(width: 8),
+                _SourceFilterChip(
+                  key: const Key('search_filter_recipes'),
+                  label: 'Receitas',
+                  selected: _sourceFilter == FoodSourceFilter.recipes,
+                  onTap: () => _onFilterChanged(FoodSourceFilter.recipes),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+
+          // Preserved-text 1-tap retry banner after AI failure (e.g. HTTP 503)
+          if (_failedAiQuery != null && _failedAiError != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: Container(
+                key: const Key('manual_search_ai_retry_banner'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppTheme.coral.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: AppTheme.coral.withValues(alpha: 0.45),
                   ),
                 ),
-              ),
-              // Quick source filter chips (Todos / TACO / Meus)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Row(
                   children: [
-                    _SourceFilterChip(
-                      key: const Key('search_filter_all'),
-                      label: 'Todos',
-                      selected: _sourceFilter == FoodSourceFilter.all,
-                      onTap: () => _onFilterChanged(FoodSourceFilter.all),
+                    const Icon(
+                      Icons.cloud_off_rounded,
+                      size: 18,
+                      color: AppTheme.coral,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _failedAiError!,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          Text(
+                            '"$_failedAiQuery" preservado',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     const SizedBox(width: 8),
-                    _SourceFilterChip(
-                      key: const Key('search_filter_taco'),
-                      label: 'TACO',
-                      selected: _sourceFilter == FoodSourceFilter.taco,
-                      onTap: () => _onFilterChanged(FoodSourceFilter.taco),
-                    ),
-                    const SizedBox(width: 8),
-                    _SourceFilterChip(
-                      key: const Key('search_filter_custom'),
-                      label: 'Meus',
-                      selected: _sourceFilter == FoodSourceFilter.custom,
-                      onTap: () => _onFilterChanged(FoodSourceFilter.custom),
+                    FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                      ),
+                      onPressed: _isEstimatingAi
+                          ? null
+                          : () => _estimateWithGemini(_failedAiQuery!),
+                      child: const Text('Tentar novamente'),
                     ),
                   ],
                 ),
               ),
-              // Preserved-text 1-tap retry banner after AI failure (e.g. HTTP 503)
-              if (_failedAiQuery != null && _failedAiError != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            ),
+
+          if (_query.trim().length >= 3)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(14),
+                onTap: _isEstimatingAi
+                    ? null
+                    : () => _estimateWithGemini(_query),
+                child: Opacity(
+                  opacity: _isEstimatingAi ? 0.55 : 1.0,
                   child: Container(
-                    key: const Key('manual_search_ai_retry_banner'),
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
                     decoration: BoxDecoration(
-                      color: AppTheme.coral.withValues(alpha: 0.12),
+                      color: AppTheme.emerald.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(14),
                       border: Border.all(
-                        color: AppTheme.coral.withValues(alpha: 0.45),
+                        color: AppTheme.emerald.withValues(alpha: 0.35),
                       ),
                     ),
                     child: Row(
                       children: [
                         const Icon(
-                          Icons.cloud_off_rounded,
+                          Icons.auto_awesome_rounded,
                           size: 18,
-                          color: AppTheme.coral,
+                          color: AppTheme.emerald,
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _failedAiError!,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: scheme.onSurface,
-                                ),
-                              ),
-                              Text(
-                                '"$_failedAiQuery" preservado',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          style: FilledButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
+                          child: Text(
+                            _isEstimatingAi
+                                ? 'Estimando "${_query.trim()}"...'
+                                : 'Estimar "${_query.trim()}" com IA Gemini',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.emerald,
                             ),
                           ),
-                          onPressed: _isEstimatingAi
-                              ? null
-                              : () => _estimateWithGemini(_failedAiQuery!),
-                          child: const Text('Tentar novamente'),
+                        ),
+                        const Icon(
+                          Icons.arrow_forward_ios_rounded,
+                          size: 14,
+                          color: AppTheme.emerald,
                         ),
                       ],
                     ),
                   ),
                 ),
-              if (_query.trim().length >= 3)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: _isEstimatingAi
-                        ? null
-                        : () => _estimateWithGemini(_query),
-                    child: Opacity(
-                      opacity: _isEstimatingAi ? 0.55 : 1.0,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 11,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppTheme.emerald.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: AppTheme.emerald.withValues(alpha: 0.35),
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(
-                              Icons.auto_awesome_rounded,
-                              size: 18,
-                              color: AppTheme.emerald,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                _isEstimatingAi
-                                    ? 'Estimando "${_query.trim()}"...'
-                                    : 'Estimar "${_query.trim()}" com IA Gemini',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppTheme.emerald,
-                                ),
-                              ),
-                            ),
-                            const Icon(
-                              Icons.arrow_forward_ios_rounded,
-                              size: 14,
-                              color: AppTheme.emerald,
-                            ),
-                          ],
-                        ),
+              ),
+            ),
+
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _results.isEmpty
+                    ? _buildEmptyState(scheme)
+                    : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                        itemCount: _results.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (context, idx) {
+                          final food = _results[idx];
+                          final isCustom = food.source != FoodSource.taco;
+                          return CompactFoodTile(
+                            food: food,
+                            isRecent:
+                                _query.trim().isEmpty &&
+                                _recentIds.contains(food.id),
+                            onTap: () => _selectFood(food),
+                            onEdit: isCustom
+                                ? () => _editCustomFood(food)
+                                : null,
+                            onDelete: isCustom
+                                ? () => _deleteCustomFood(food)
+                                : null,
+                          );
+                        },
                       ),
-                    ),
-                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(ColorScheme scheme) {
+    if (_sourceFilter == FoodSourceFilter.recipes && _query.trim().isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.soup_kitchen_outlined,
+                size: 46,
+                color: AppTheme.violetFiber,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Nenhuma receita salva ainda',
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurface,
                 ),
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : _results.isEmpty
-                        ? Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(28),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.search_off_rounded,
-                                    size: 46,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    _sourceFilter == FoodSourceFilter.custom
-                                        ? 'Nenhum alimento personalizado encontrado.'
-                                        : 'Nenhum item encontrado na base local.',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      color: scheme.onSurface,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    'Use a estimativa inteligente com IA acima ou cadastre o alimento manualmente.',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: scheme.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          )
-                        : ListView.separated(
-                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                            itemCount: _results.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 8),
-                            itemBuilder: (context, idx) {
-                              final food = _results[idx];
-                              final isCustom = food.source != FoodSource.taco;
-                              return _FoodSearchTile(
-                                food: food,
-                                isRecent:
-                                    _query.trim().isEmpty &&
-                                    _recentIds.contains(food.id),
-                                onTap: () => _selectFood(food),
-                                onEdit: isCustom
-                                    ? () => _editCustomFood(food)
-                                    : null,
-                                onDelete: isCustom
-                                    ? () => _deleteCustomFood(food)
-                                    : null,
-                              );
-                            },
-                          ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Dite os ingredientes da panela por áudio ou monte manualmente com o peso final pronto.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                key: const Key('recipes_empty_dictate_button'),
+                onPressed: _isDictatingRecipe
+                    ? null
+                    : _dictateRecipeFromEmptyState,
+                icon: const Icon(Icons.mic_rounded, size: 18),
+                label: const Text('Ditar receita por áudio'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                key: const Key('recipes_empty_create_manual_button'),
+                onPressed: _openCreateRecipeSheet,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Criar manualmente'),
               ),
             ],
           ),
+        ),
+      );
+    }
 
-          // TAB 2: Saved Favorite Meals (1-tap logging)
-          savedMealsAsync.when(
-            loading: () => const Center(child: CircularProgressIndicator()),
-            error: (err, _) => Center(child: Text('Erro: $err')),
-            data: (meals) {
-              if (meals.isEmpty) {
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(28),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.bookmark_border_rounded,
-                          size: 52,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          'Nenhum Prato Favorito ainda',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'No Dashboard, toque no menu (⋮) de qualquer refeição registrada e escolha "Salvar como Prato Favorito" para lançar em 1 toque.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              return ListView.separated(
-                padding: const EdgeInsets.all(16),
-                itemCount: meals.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 10),
-                itemBuilder: (context, idx) {
-                  final meal = meals[idx];
-                  return Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  meal.name,
-                                  style: TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w700,
-                                    color: scheme.onSurface,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  '${meal.items.length} itens • ${meal.totalKcal.round()} kcal • ${meal.totalProtein.toStringAsFixed(1)}g prot',
-                                  style: AppTheme.tabular(
-                                    const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: AppTheme.emerald,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  meal.items
-                                      .map((i) => '${i.foodName} (${i.grams.round()}g)')
-                                      .join(', '),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Column(
-                            children: [
-                              FilledButton(
-                                style: FilledButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 8,
-                                  ),
-                                ),
-                                onPressed: () => _quickLogFavorite(meal),
-                                child: const Text('+1 toque'),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                tooltip: 'Excluir favorito',
-                                icon: Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 18,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                                onPressed: () => ref
-                                    .read(savedMealsProvider.notifier)
-                                    .deleteSavedMeal(meal.id),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              );
-            },
-          ),
-        ],
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.search_off_rounded,
+              size: 46,
+              color: scheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _sourceFilter == FoodSourceFilter.customSimple
+                  ? 'Nenhum alimento personalizado encontrado.'
+                  : _sourceFilter == FoodSourceFilter.recipes
+                      ? 'Nenhuma receita encontrada.'
+                      : 'Nenhum item encontrado na base local.',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Use a estimativa inteligente com IA acima ou cadastre em "+ Novo".',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -948,220 +964,6 @@ class _SourceFilterChip extends StatelessWidget {
       selected: selected,
       visualDensity: VisualDensity.compact,
       onSelected: (_) => onTap(),
-    );
-  }
-}
-
-class _FoodSearchTile extends StatelessWidget {
-  final FoodItem food;
-  final bool isRecent;
-  final VoidCallback onTap;
-  final VoidCallback? onEdit;
-  final VoidCallback? onDelete;
-
-  const _FoodSearchTile({
-    required this.food,
-    this.isRecent = false,
-    required this.onTap,
-    this.onEdit,
-    this.onDelete,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isCustom = food.source != FoodSource.taco;
-    final isRecipe = food.isRecipe;
-    final badgeLabel = isRecipe
-        ? 'Receita'
-        : (isCustom ? 'Personalizado' : food.source.label);
-    final badgeBg = isRecipe
-        ? AppTheme.violetFiber.withValues(alpha: 0.16)
-        : (isCustom
-            ? AppTheme.skyCarbs.withValues(alpha: 0.14)
-            : scheme.surfaceContainerHigh);
-    final badgeFg = isRecipe
-        ? AppTheme.violetFiber
-        : (isCustom ? AppTheme.skyCarbs : scheme.onSurfaceVariant);
-
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            food.displayName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          key: isRecipe
-                              ? Key('food_tile_recipe_badge_${food.id}')
-                              : null,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: badgeBg,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            badgeLabel,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: badgeFg,
-                            ),
-                          ),
-                        ),
-                        if (isRecent) ...[
-                          const SizedBox(width: 4),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.emerald.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: const Text(
-                              'Recente',
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.emerald,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      'Por 100g: ${food.proteinPer100g.toStringAsFixed(1)}g P • ${food.carbsPer100g.toStringAsFixed(1)}g C • ${food.fatPer100g.toStringAsFixed(1)}g G',
-                      style: AppTheme.tabular(
-                        TextStyle(
-                          fontSize: 12,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    if (isRecipe && food.recipeYieldG != null)
-                      Text(
-                        'Rendimento: ${food.recipeYieldG!.round()}g • Porção: ${food.defaultServingG.round()}g',
-                        style: AppTheme.tabular(
-                          TextStyle(
-                            fontSize: 11,
-                            color: AppTheme.violetFiber.withValues(alpha: 0.88),
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      )
-                    else if (food.defaultServingLabel != null &&
-                        food.defaultServingLabel!.isNotEmpty)
-                      Text(
-                        food.defaultServingLabel!,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    '${food.kcalPer100g.round()}',
-                    style: AppTheme.tabular(
-                      TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    'kcal/100g',
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-              if (isCustom && (onEdit != null || onDelete != null))
-                PopupMenuButton<String>(
-                  key: Key('custom_food_menu_${food.id}'),
-                  tooltip: 'Opções do alimento personalizado',
-                  padding: EdgeInsets.zero,
-                  icon: Icon(
-                    Icons.more_vert_rounded,
-                    size: 20,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  onSelected: (value) {
-                    if (value == 'edit') {
-                      onEdit?.call();
-                    } else if (value == 'delete') {
-                      onDelete?.call();
-                    }
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(
-                      value: 'edit',
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.edit_outlined, size: 19),
-                        title: Text('Editar'),
-                      ),
-                    ),
-                    PopupMenuItem(
-                      value: 'delete',
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(
-                          Icons.delete_outline_rounded,
-                          size: 19,
-                          color: AppTheme.coral,
-                        ),
-                        title: Text(
-                          'Excluir',
-                          style: TextStyle(color: AppTheme.coral),
-                        ),
-                      ),
-                    ),
-                  ],
-                )
-              else
-                const SizedBox(width: 6),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

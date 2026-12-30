@@ -1,6 +1,6 @@
 import 'package:nutricut/domain/entities/food_item.dart';
 
-enum FoodSourceFilter { all, taco, custom }
+enum FoodSourceFilter { all, taco, custom, customSimple, recipes }
 
 class ScoredFoodItem {
   final FoodItem item;

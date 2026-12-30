@@ -1024,9 +1024,10 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
                 ),
               ),
 
-              // Sticky Footer: Dual finalization (Create/Group) OR Save Changes (Edit)
+              // Compact Sticky Footer: Inline Refeição + Porção (g) above 2 action buttons
               Container(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                key: const Key('recipe_sticky_footer'),
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerLow,
                   border: Border(top: BorderSide(color: scheme.outline)),
@@ -1047,66 +1048,85 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // Horizontal Meal selector + Portion to log now
-                          KeyedSubtree(
-                            key: _mealScrollKey,
-                            child: SingleChildScrollView(
-                              controller: _mealScrollController,
-                              scrollDirection: Axis.horizontal,
-                              child: Row(
-                                children: MealType.values.map((type) {
-                                  final selected = type == _selectedMealType;
-                                  return Padding(
-                                    key: _mealChipKeys[type],
-                                    padding: EdgeInsets.only(
-                                      right:
-                                          type == MealType.values.last ? 0 : 6,
-                                    ),
-                                    child: ChoiceChip(
-                                      selected: selected,
-                                      visualDensity: VisualDensity.compact,
-                                      label: Text(
-                                        type.label,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                      onSelected: (_) {
-                                        AppHaptics.selection();
-                                        setState(
-                                          () => _selectedMealType = type,
+                          // Compact horizontal row: Refeição chips + Porção (g)
+                          Row(
+                            children: [
+                              Expanded(
+                                child: KeyedSubtree(
+                                  key: _mealScrollKey,
+                                  child: SingleChildScrollView(
+                                    controller: _mealScrollController,
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      children: MealType.values.map((type) {
+                                        final selected =
+                                            type == _selectedMealType;
+                                        return Padding(
+                                          key: _mealChipKeys[type],
+                                          padding: EdgeInsets.only(
+                                            right: type == MealType.values.last
+                                                ? 0
+                                                : 6,
+                                          ),
+                                          child: ChoiceChip(
+                                            selected: selected,
+                                            visualDensity: VisualDensity.compact,
+                                            label: Text(
+                                              type.label,
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                              ),
+                                            ),
+                                            onSelected: (_) {
+                                              AppHaptics.selection();
+                                              setState(
+                                                () => _selectedMealType = type,
+                                              );
+                                              WidgetsBinding.instance
+                                                  .addPostFrameCallback((_) {
+                                                _scrollToSelectedMeal(
+                                                  animate: true,
+                                                );
+                                              });
+                                            },
+                                          ),
                                         );
-                                        WidgetsBinding.instance
-                                            .addPostFrameCallback((_) {
-                                          _scrollToSelectedMeal(animate: true);
-                                        });
-                                      },
+                                      }).toList(),
                                     ),
-                                  );
-                                }).toList(),
+                                  ),
+                                ),
                               ),
-                            ),
+                              const SizedBox(width: 8),
+                              SizedBox(
+                                width: 108,
+                                child: TextField(
+                                  key: const Key('recipe_log_portion_field'),
+                                  controller: _logPortionCtrl,
+                                  keyboardType:
+                                      const TextInputType.numberWithOptions(
+                                        decimal: true,
+                                      ),
+                                  style: AppTheme.tabular(
+                                    const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  onChanged: (_) => setState(() {}),
+                                  decoration: const InputDecoration(
+                                    isDense: true,
+                                    contentPadding: EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 9,
+                                    ),
+                                    labelText: 'Porção (g)',
+                                    suffixText: 'g',
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 8),
-                          TextField(
-                            key: const Key('recipe_log_portion_field'),
-                            controller: _logPortionCtrl,
-                            keyboardType:
-                                const TextInputType.numberWithOptions(
-                                  decimal: true,
-                                ),
-                            style: AppTheme.tabular(
-                              const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            onChanged: (_) => setState(() {}),
-                            decoration: const InputDecoration(
-                              isDense: true,
-                              labelText: 'Porção para registrar agora (g)',
-                              suffixText: 'g',
-                            ),
-                          ),
-                          const SizedBox(height: 10),
                           Row(
                             children: [
                               Expanded(
@@ -1121,14 +1141,14 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
                                     ),
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 8,
-                                      vertical: 12,
+                                      vertical: 11,
                                     ),
                                   ),
                                   onPressed: _canSaveRecipe
                                       ? () => _submit(logPortion: false)
                                       : null,
                                   child: const Text(
-                                    'Só salvar receita',
+                                    'Só salvar',
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 12.5,
@@ -1147,7 +1167,7 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
                                       : null,
                                   icon: const Icon(Icons.check_rounded, size: 18),
                                   label: const Text(
-                                    'Salvar e registrar porção',
+                                    'Salvar e registrar',
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
