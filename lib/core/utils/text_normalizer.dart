@@ -288,6 +288,9 @@ class TextNormalizer {
     if (token.endsWith('res') && token.length >= 6) {
       return token.substring(0, token.length - 2);
     }
+    if (token.endsWith('zes') && token.length >= 5) {
+      return token.substring(0, token.length - 2);
+    }
     if (token.endsWith('s') &&
         !token.endsWith('ss') &&
         !token.endsWith('us') &&
@@ -295,6 +298,34 @@ class TextNormalizer {
       return token.substring(0, token.length - 1);
     }
     return token;
+  }
+
+  /// Returns minimal pt-BR SQL `LIKE` token variants for a stemmed token so
+  /// already-indexed irregular plurals in `foods.normalized_search` (e.g.
+  /// `paes`, `feijoes`, `bombons`, `pasteis`, `integrais`, `pudins`, `nozes`)
+  /// match singular queries directly in SQLite without requiring a DB migration.
+  static List<String> sqlSearchVariants(String stemmedToken) {
+    final t = stemmedToken.trim();
+    if (t.isEmpty) return const [];
+    final variants = <String>[t];
+    if (t.endsWith('ao') && t.length >= 3) {
+      final root = t.substring(0, t.length - 2);
+      variants.add('${root}oes');
+      variants.add('${root}aes');
+    } else if (t.endsWith('om') && t.length >= 4) {
+      variants.add('${t.substring(0, t.length - 2)}ons');
+    } else if (t.endsWith('al') && t.length >= 4) {
+      variants.add('${t.substring(0, t.length - 2)}ais');
+    } else if (t.endsWith('el') && t.length >= 4) {
+      variants.add('${t.substring(0, t.length - 2)}eis');
+    } else if (t.endsWith('ol') && t.length >= 4) {
+      variants.add('${t.substring(0, t.length - 2)}ois');
+    } else if (t.endsWith('m') && t.length >= 4) {
+      variants.add('${t.substring(0, t.length - 1)}ns');
+    } else if (t.endsWith('z') && t.length >= 3) {
+      variants.add('${t}es');
+    }
+    return variants;
   }
 
   /// Tokenizes a normalized text into stemmed whole-word tokens for exact matching.
@@ -307,6 +338,24 @@ class TextNormalizer {
       if (stemmed.isNotEmpty) words.add(stemmed);
     }
     return words;
+  }
+
+  /// Tokenizes raw text into stemmed words AND apostrophe/hyphen-collapsed
+  /// forms (e.g., `"Hellmann's"` -> `{"hellmann", "hellmanns"}`,
+  /// `"Kit-Kat"` -> `{"kit", "kat", "kitkat"}`).
+  static Set<String> tokenizeStemmedWordsWithCollapsed(String raw) {
+    final norm = normalize(raw);
+    if (norm.isEmpty) return const {};
+    final out = <String>{...tokenizeStemmedWords(norm)};
+    final collapsed = raw
+        .toLowerCase()
+        .replaceAll(RegExp(r"['’`\-]"), '')
+        .trim();
+    final normCollapsed = normalize(collapsed);
+    if (normCollapsed.isNotEmpty && normCollapsed != norm) {
+      out.addAll(tokenizeStemmedWords(normCollapsed));
+    }
+    return out;
   }
 
   /// Extracts primary food tokens and soft nutritional modifiers from a user or AI query.

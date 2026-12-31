@@ -370,6 +370,8 @@ class NutritionLookupService {
 
     // Stage 2: Open Food Facts Brasil (<= 3s timeout + Atwater + category filter)
     final offCandidates = <NutritionLookupCandidate>[];
+    final externalShouldOutrankLocal =
+        needsExternalBrandLookup || (!hasStrongCustomMatch && !hasStrongTacoMatch);
     if (shouldRunExternalCascade) {
       final offResult = await _openFoodFacts.searchProductsBrazilDetailed(
         effectiveQuery,
@@ -382,7 +384,7 @@ class NutritionLookupService {
           _toCandidate(
             item,
             NutritionDataSource.openFoodFacts,
-            matchScore: needsExternalBrandLookup ? 0.85 : 0.75,
+            matchScore: externalShouldOutrankLocal ? 0.85 : 0.75,
           ),
         );
       }
@@ -426,7 +428,7 @@ class NutritionLookupService {
               brand: hit.brand,
               barcode: hit.barcode,
               source: hit.source,
-              matchScore: needsExternalBrandLookup
+              matchScore: externalShouldOutrankLocal
                   ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
                   : hit.matchScore,
               kcalPer100g: hit.kcalPer100g,
@@ -454,9 +456,10 @@ class NutritionLookupService {
       }
     }
 
-    // When a branded external cascade succeeded (OFF or WEB_SEARCH), present
-    // the brand-matched external hits ahead of partial generic TACO fallbacks.
-    final combinedCandidates = (needsExternalBrandLookup &&
+    // Whenever external cascade succeeded and local retrieval had no strong match
+    // (or a commercial brand was absent from CUSTOM), rank verified external hits
+    // ahead of weak partial local candidates so the LLM does not fall back to AI_ESTIMATE.
+    final combinedCandidates = (externalShouldOutrankLocal &&
             (offCandidates.isNotEmpty || webCandidates.isNotEmpty))
         ? <NutritionLookupCandidate>[
             ...offCandidates,
@@ -503,10 +506,11 @@ class NutritionLookupService {
       return true;
     }
     final top = scoredCustom.first.item;
-    final itemNorm = top.normalizedSearchIndex;
-    final itemWords = TextNormalizer.tokenizeStemmedWords(itemNorm);
-    final brandTokens = TextNormalizer.tokenizeStemmedWords(
-      TextNormalizer.normalize(cleanBrand),
+    final itemWords = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      '${top.name} ${top.brand ?? ''} ${top.aliases ?? ''}',
+    );
+    final brandTokens = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      cleanBrand,
     ).where((w) => w.length >= 2 && !TextNormalizer.pureStopwords.contains(w));
 
     if (brandTokens.isEmpty) return true;
@@ -530,7 +534,9 @@ class NutritionLookupService {
     if (top.matchScore < strongLocalMatchThreshold) return false;
 
     final topNorm = top.item.normalizedSearchIndex;
-    final topWords = TextNormalizer.tokenizeStemmedWords(topNorm);
+    final topWords = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      '${top.item.name} ${top.item.brand ?? ''} ${top.item.aliases ?? ''} $topNorm',
+    );
 
     final requiredTokens = profile.primaryTokens.isNotEmpty
         ? profile.primaryTokens

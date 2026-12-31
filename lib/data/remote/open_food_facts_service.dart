@@ -563,8 +563,91 @@ class OpenFoodFactsService {
     return detailed.items;
   }
 
+  /// Builds a concise 2-token fallback subquery (`main token + brand`) when a
+  /// multi-token (3+ meaningful tokens) Open Food Facts query returns empty or
+  /// all candidates are rejected, avoiding false misses from extra descriptive
+  /// nouns or modifiers in voice/text transcriptions.
+  static String? buildReducedSubquery(String query, {String? brand}) {
+    final normQuery = TextNormalizer.normalize(query);
+    if (normQuery.isEmpty) return null;
+
+    final meaningfulWords = normQuery
+        .split(' ')
+        .where(
+          (w) =>
+              w.isNotEmpty &&
+              !TextNormalizer.pureStopwords.contains(w) &&
+              !TextNormalizer.discardNoiseTokens.contains(w),
+        )
+        .toList();
+    if (meaningfulWords.length < 3) return null;
+
+    final profile = TextNormalizer.extractSearchTokens(query);
+    final nonStylePrimary = profile.primaryTokens
+        .where((t) => !OffNutritionValidator._commercialStyleWords.contains(t))
+        .toList();
+    final primaryPool =
+        nonStylePrimary.isNotEmpty ? nonStylePrimary : profile.primaryTokens;
+
+    final cleanBrand = brand?.trim();
+    final brandTokens = (cleanBrand != null && cleanBrand.isNotEmpty)
+        ? TextNormalizer.normalize(cleanBrand)
+            .split(' ')
+            .where(
+              (w) => w.isNotEmpty && !TextNormalizer.pureStopwords.contains(w),
+            )
+            .toList()
+        : const <String>[];
+
+    String? reduced;
+    if (brandTokens.isNotEmpty) {
+      final brandToken = brandTokens.first;
+      final brandStemSet = TextNormalizer.tokenizeStemmedWords(
+        brandTokens.join(' '),
+      );
+      final mainToken = primaryPool.firstWhere(
+        (t) =>
+            !brandStemSet.contains(t) &&
+            !brandStemSet.contains(TextNormalizer.stemToken(t)),
+        orElse: () => meaningfulWords.firstWhere(
+          (w) => !brandStemSet.contains(TextNormalizer.stemToken(w)),
+          orElse: () => '',
+        ),
+      );
+      if (mainToken.isNotEmpty) {
+        reduced = '$mainToken $brandToken';
+      }
+    } else if (primaryPool.length >= 2) {
+      // Portuguese noun phrases typically place the food category head first
+      // and the brand/line qualifier last (e.g., "<tipo> <descritor> <marca>").
+      final mainToken = primaryPool.first;
+      final brandLikeToken = primaryPool.last;
+      if (mainToken != brandLikeToken) {
+        reduced = '$mainToken $brandLikeToken';
+      }
+    } else if (primaryPool.length == 1) {
+      final qualifier = profile.modifierTokens.firstWhere(
+        (m) => m != 'com' && m != 'sem',
+        orElse: () => '',
+      );
+      if (qualifier.isNotEmpty) {
+        reduced = '${primaryPool.first} $qualifier';
+      }
+    }
+
+    if (reduced == null) return null;
+    final normReduced = TextNormalizer.normalize(reduced);
+    if (normReduced.isEmpty || normReduced == normQuery) return null;
+    return reduced;
+  }
+
   /// Detailed variant of [searchProductsBrazil] returning exact outcome status
   /// and rejection reason for deterministic cascade tracing.
+  ///
+  /// Enforces a strict global timeout (`<= 3s`). When a multi-token (3+ tokens)
+  /// search returns empty or all candidates are rejected, executes at most ONE
+  /// reduced 2-token subquery (`main token + brand`) within the remaining
+  /// global timeout budget, still gated by [OffNutritionValidator].
   Future<OffSearchResult> searchProductsBrazilDetailed(
     String query, {
     String? brand,
@@ -583,6 +666,52 @@ class OpenFoodFactsService {
     final effectiveTimeout = timeout > defaultTextSearchTimeout
         ? defaultTextSearchTimeout
         : timeout;
+    final stopwatch = Stopwatch()..start();
+
+    final primaryResult = await _executeSingleBrazilSearch(
+      trimmed,
+      brand: brand,
+      pageSize: pageSize,
+      timeout: effectiveTimeout,
+    );
+
+    if (primaryResult.status == 'ok' ||
+        primaryResult.status == 'timeout' ||
+        primaryResult.status == 'http_error' ||
+        primaryResult.status == 'network_error') {
+      return primaryResult;
+    }
+
+    // At most ONE reduced 2-token subquery when a 3+ token query missed or was rejected.
+    final reducedQuery = buildReducedSubquery(trimmed, brand: brand);
+    if (reducedQuery == null) {
+      return primaryResult;
+    }
+
+    final remaining = effectiveTimeout - stopwatch.elapsed;
+    if (remaining <= const Duration(milliseconds: 250)) {
+      return primaryResult;
+    }
+
+    final subResult = await _executeSingleBrazilSearch(
+      reducedQuery,
+      brand: brand,
+      pageSize: pageSize,
+      timeout: remaining,
+    );
+
+    if (subResult.status == 'ok') {
+      return subResult;
+    }
+    return primaryResult.status == 'rejected' ? primaryResult : subResult;
+  }
+
+  Future<OffSearchResult> _executeSingleBrazilSearch(
+    String trimmed, {
+    String? brand,
+    required int pageSize,
+    required Duration timeout,
+  }) async {
     final fetchPageSize = math.max(pageSize * 2, 6);
 
     final uri = Uri.https(
@@ -608,7 +737,7 @@ class OpenFoodFactsService {
               'Accept': 'application/json',
             },
           )
-          .timeout(effectiveTimeout);
+          .timeout(timeout);
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         return OffSearchResult(
