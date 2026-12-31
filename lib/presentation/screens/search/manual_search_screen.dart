@@ -537,6 +537,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen> {
     if (res == null || !mounted) return;
 
     await ref.read(foodRepositoryProvider).saveFood(res.food);
+    ref.invalidate(customFoodLookupMapProvider);
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
     await _runSearch(_query);
 
@@ -565,6 +566,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen> {
     if (res == null || !mounted) return;
 
     await ref.read(foodRepositoryProvider).saveFood(res.food);
+    ref.invalidate(customFoodLookupMapProvider);
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
     await _runSearch(_query);
 
@@ -607,6 +609,7 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen> {
 
     await AppHaptics.medium();
     await ref.read(foodRepositoryProvider).softDeleteFood(food.id);
+    ref.invalidate(customFoodLookupMapProvider);
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
     await _runSearch(_query);
 
@@ -657,40 +660,44 @@ class _ManualSearchScreenState extends ConsumerState<ManualSearchScreen> {
           ),
 
           // Single horizontal row of 4 mutually exclusive chips: Todos | TACO | Meus | Receitas
-          SizedBox(
-            height: 40,
-            child: ListView(
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SingleChildScrollView(
+              key: const Key('manual_search_filter_chips_row'),
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              children: [
-                _SourceFilterChip(
-                  key: const Key('search_filter_all'),
-                  label: 'Todos',
-                  selected: _sourceFilter == FoodSourceFilter.all,
-                  onTap: () => _onFilterChanged(FoodSourceFilter.all),
-                ),
-                const SizedBox(width: 8),
-                _SourceFilterChip(
-                  key: const Key('search_filter_taco'),
-                  label: 'TACO',
-                  selected: _sourceFilter == FoodSourceFilter.taco,
-                  onTap: () => _onFilterChanged(FoodSourceFilter.taco),
-                ),
-                const SizedBox(width: 8),
-                _SourceFilterChip(
-                  key: const Key('search_filter_custom'),
-                  label: 'Meus',
-                  selected: _sourceFilter == FoodSourceFilter.customSimple,
-                  onTap: () => _onFilterChanged(FoodSourceFilter.customSimple),
-                ),
-                const SizedBox(width: 8),
-                _SourceFilterChip(
-                  key: const Key('search_filter_recipes'),
-                  label: 'Receitas',
-                  selected: _sourceFilter == FoodSourceFilter.recipes,
-                  onTap: () => _onFilterChanged(FoodSourceFilter.recipes),
-                ),
-              ],
+              child: Row(
+                children: [
+                  _SourceFilterChip(
+                    key: const Key('search_filter_all'),
+                    label: 'Todos',
+                    selected: _sourceFilter == FoodSourceFilter.all,
+                    onTap: () => _onFilterChanged(FoodSourceFilter.all),
+                  ),
+                  const SizedBox(width: 6),
+                  _SourceFilterChip(
+                    key: const Key('search_filter_taco'),
+                    label: 'TACO',
+                    selected: _sourceFilter == FoodSourceFilter.taco,
+                    onTap: () => _onFilterChanged(FoodSourceFilter.taco),
+                  ),
+                  const SizedBox(width: 6),
+                  _SourceFilterChip(
+                    key: const Key('search_filter_custom'),
+                    label: 'Meus',
+                    selected: _sourceFilter == FoodSourceFilter.customSimple,
+                    onTap: () =>
+                        _onFilterChanged(FoodSourceFilter.customSimple),
+                  ),
+                  const SizedBox(width: 6),
+                  _SourceFilterChip(
+                    key: const Key('search_filter_recipes'),
+                    label: 'Receitas',
+                    selected: _sourceFilter == FoodSourceFilter.recipes,
+                    onTap: () => _onFilterChanged(FoodSourceFilter.recipes),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 6),
@@ -963,6 +970,9 @@ class _SourceFilterChip extends StatelessWidget {
       ),
       selected: selected,
       visualDensity: VisualDensity.compact,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
       onSelected: (_) => onTap(),
     );
   }

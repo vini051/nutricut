@@ -37,8 +37,8 @@ class MultimodalBottomBar extends StatelessWidget {
           duration: const Duration(milliseconds: 150),
           opacity: enabled ? 1.0 : 0.65,
           child: Container(
-            margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
             decoration: BoxDecoration(
               color: isDark ? const Color(0xFF1A1E24) : Colors.white,
               borderRadius: BorderRadius.circular(26),
@@ -54,24 +54,28 @@ class MultimodalBottomBar extends StatelessWidget {
               ],
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
-                _DockShortcut(
-                  icon: Icons.camera_alt_outlined,
-                  label: 'Câmera',
-                  onTap: () {
-                    AppHaptics.selection();
-                    onCameraTap();
-                  },
+                Expanded(
+                  child: _DockShortcut(
+                    icon: Icons.camera_alt_outlined,
+                    label: 'Câmera',
+                    onTap: () {
+                      AppHaptics.selection();
+                      onCameraTap();
+                    },
+                  ),
                 ),
-                _DockShortcut(
-                  icon: Icons.qr_code_scanner_rounded,
-                  label: 'Código',
-                  onTap: () {
-                    AppHaptics.selection();
-                    onBarcodeTap();
-                  },
+                Expanded(
+                  child: _DockShortcut(
+                    icon: Icons.qr_code_scanner_rounded,
+                    label: 'Código',
+                    onTap: () {
+                      AppHaptics.selection();
+                      onBarcodeTap();
+                    },
+                  ),
                 ),
+                const SizedBox(width: 4),
                 // Prominent central voice button (supports tap & long-press)
                 GestureDetector(
                   onLongPressStart: (_) {
@@ -85,8 +89,8 @@ class MultimodalBottomBar extends StatelessWidget {
                     onVoiceTap();
                   },
                   child: Container(
-                    height: 54,
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    height: 50,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
                     decoration: BoxDecoration(
                       gradient: const LinearGradient(
                         colors: [AppTheme.emerald, Color(0xFF059669)],
@@ -105,14 +109,16 @@ class MultimodalBottomBar extends StatelessWidget {
                     child: const Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.mic_rounded, color: Colors.white, size: 24),
-                        SizedBox(width: 6),
+                        Icon(Icons.mic_rounded, color: Colors.white, size: 22),
+                        SizedBox(width: 5),
                         Text(
                           'Falar',
+                          maxLines: 1,
+                          softWrap: false,
                           style: TextStyle(
                             color: Colors.white,
                             fontWeight: FontWeight.w700,
-                            fontSize: 14.5,
+                            fontSize: 14,
                             letterSpacing: -0.2,
                           ),
                         ),
@@ -120,21 +126,26 @@ class MultimodalBottomBar extends StatelessWidget {
                     ),
                   ),
                 ),
-                _DockShortcut(
-                  icon: Icons.search_rounded,
-                  label: 'Buscar',
-                  onTap: () {
-                    AppHaptics.selection();
-                    onSearchTap();
-                  },
+                const SizedBox(width: 4),
+                Expanded(
+                  child: _DockShortcut(
+                    icon: Icons.search_rounded,
+                    label: 'Buscar',
+                    onTap: () {
+                      AppHaptics.selection();
+                      onSearchTap();
+                    },
+                  ),
                 ),
-                _DockShortcut(
-                  icon: Icons.menu_book_rounded,
-                  label: 'Receitas',
-                  onTap: () {
-                    AppHaptics.selection();
-                    onRecipesTap();
-                  },
+                Expanded(
+                  child: _DockShortcut(
+                    icon: Icons.menu_book_rounded,
+                    label: 'Receitas',
+                    onTap: () {
+                      AppHaptics.selection();
+                      onRecipesTap();
+                    },
+                  ),
                 ),
               ],
             ),
@@ -163,18 +174,23 @@ class _DockShortcut extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 22, color: scheme.onSurface),
+            Icon(icon, size: 21, color: scheme.onSurface),
             const SizedBox(height: 2),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurfaceVariant,
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
           ],

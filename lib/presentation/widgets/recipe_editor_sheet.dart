@@ -553,46 +553,23 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
               ),
               // Header
               Padding(
-                padding: const EdgeInsets.fromLTRB(18, 12, 12, 8),
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
                 child: Row(
                   children: [
                     Expanded(
-                      child: Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              _isEditing ? 'Editar Receita' : 'Nova Receita',
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.3,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.violetFiber.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: const Text(
-                              'Receita',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.violetFiber,
-                              ),
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        _isEditing ? 'Editar Receita' : 'Nova Receita',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 17.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.3,
+                          color: scheme.onSurface,
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     OutlinedButton.icon(
                       key: const Key('recipe_dictate_audio_button'),
                       onPressed:
@@ -955,12 +932,16 @@ class _RecipeEditorSheetState extends ConsumerState<RecipeEditorSheet> {
                     // Sub-ingredients header + list
                     Row(
                       children: [
-                        Text(
-                          'Ingredientes da panela (${_ingredients.length})',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                            color: scheme.onSurface,
+                        Expanded(
+                          child: Text(
+                            'Ingredientes da panela (${_ingredients.length})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: scheme.onSurface,
+                            ),
                           ),
                         ),
                       ],
