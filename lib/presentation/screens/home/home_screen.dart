@@ -30,6 +30,7 @@ import 'package:nutricut/presentation/widgets/calorie_ring_card.dart';
 import 'package:nutricut/presentation/widgets/copy_meal_sheet.dart';
 import 'package:nutricut/presentation/widgets/meal_section_card.dart';
 import 'package:nutricut/presentation/widgets/multimodal_bottom_bar.dart';
+import 'package:nutricut/presentation/widgets/plate_photo_context_sheet.dart';
 import 'package:nutricut/presentation/widgets/recipe_editor_sheet.dart';
 import 'package:nutricut/presentation/widgets/review_items_sheet.dart';
 import 'package:nutricut/presentation/widgets/sync_status_badge.dart';
@@ -507,7 +508,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       final isLabelMode = choice == _VisionChoice.labelCamera ||
           choice == _VisionChoice.labelGallery;
 
-      await _submitPhotoToGemini(bytes: bytes, isLabelMode: isLabelMode);
+      if (isLabelMode) {
+        await _submitPhotoToGemini(bytes: bytes, isLabelMode: true);
+      } else {
+        final contextPayload = await PlatePhotoContextSheet.show(
+          context,
+          imageBytes: bytes,
+        );
+        if (contextPayload == null || !mounted) return;
+        await _submitPhotoToGemini(
+          bytes: contextPayload.imageBytes,
+          mimeType: contextPayload.imageMimeType,
+          isLabelMode: false,
+          textContext: contextPayload.textContext,
+          audioBytes: contextPayload.audioBytes,
+          audioMimeType: contextPayload.audioMimeType,
+          audioDuration: contextPayload.audioDuration,
+        );
+      }
     } finally {
       _setInFlight(false);
     }
@@ -518,6 +536,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required bool isLabelMode,
     String mimeType = 'image/jpeg',
     String? initialBarcode,
+    String? textContext,
+    Uint8List? audioBytes,
+    String? audioMimeType,
+    Duration? audioDuration,
   }) async {
     final settings = await ref.read(settingsProvider.future);
     if (!mounted) return;
@@ -530,7 +552,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             : 'Analisando seu prato...',
         subtitle: isLabelMode
             ? 'Convertendo rótulo para valores por 100g via OCR'
-            : 'Identificando porções e pesos estimados via ${settings.geminiModel}',
+            : 'Identificando alimentos e consultando a base via ${settings.geminiModel}',
       ),
     );
 
@@ -576,6 +598,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         final parsed = await ref.read(geminiServiceProvider).parseDishPhoto(
               imageBytes: bytes,
               mimeType: mimeType,
+              textContext: textContext,
+              audioBytes: audioBytes,
+              audioMimeType: audioMimeType ?? 'audio/mp4',
               model: settings.geminiModel,
             );
         ref.read(pendingAiInputProvider.notifier).clear();
@@ -605,8 +630,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (isDomainValidation) {
         ref.read(pendingAiInputProvider.notifier).clear();
       } else {
-        // Preserve captured photo bytes (and any scanned barcode) so user can
-        // retry in 1 tap on 503/offline without losing EAN linkage.
+        // Preserve captured photo bytes + optional multimodal context (and any
+        // scanned barcode) so user can retry in 1 tap on 503/offline.
         ref.read(pendingAiInputProvider.notifier).preserve(
               PendingAiInput(
                 kind: isLabelMode
@@ -614,6 +639,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     : PendingAiInputKind.dishPhoto,
                 bytes: bytes,
                 mimeType: mimeType,
+                textContext: isLabelMode ? null : textContext,
+                contextAudioBytes: isLabelMode ? null : audioBytes,
+                contextAudioMimeType: isLabelMode ? null : audioMimeType,
+                contextAudioDuration: isLabelMode ? null : audioDuration,
                 initialBarcode: initialBarcode,
                 errorMessage: e is AppException ? e.message : e.toString(),
                 failedAt: DateTime.now(),
@@ -704,6 +733,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               bytes: pending.bytes!,
               mimeType: pending.mimeType ?? 'image/jpeg',
               isLabelMode: false,
+              textContext: pending.textContext,
+              audioBytes: pending.contextAudioBytes,
+              audioMimeType: pending.contextAudioMimeType,
+              audioDuration: pending.contextAudioDuration,
             );
           }
         case PendingAiInputKind.labelPhoto:
@@ -1095,6 +1128,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         const CredentialsPresence();
     final logsAsync = ref.watch(dailyLogsProvider);
     final yesterdayLogs = ref.watch(yesterdayLogsProvider).value ?? const [];
+    final customFoodsById =
+        ref.watch(customFoodLookupMapProvider).value ?? const <String, FoodItem>{};
     final totals = ref.watch(dailyTotalsProvider);
     final pendingAi = ref.watch(pendingAiInputProvider);
 
@@ -1270,6 +1305,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 child: MealSectionCard(
                   mealType: mealType,
                   entries: mealEntries,
+                  customFoodsById: customFoodsById,
                   onAddToMeal: () => ManualSearchScreen.open(
                     context,
                     defaultMealType: mealType,

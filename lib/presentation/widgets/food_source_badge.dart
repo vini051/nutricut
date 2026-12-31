@@ -154,6 +154,85 @@ class FoodSourceBadge extends StatelessWidget {
   }
 }
 
+/// Single semantic origin icon rendered inline next to each meal log item on
+/// `HomeScreen`, aligned 1:1 with [FoodBadgeStyle] colors:
+/// - `TACO`: `Icons.verified_rounded` in emerald green (`15`)
+/// - `Receita`: `Icons.menu_book_rounded` in indigo/violet (`14.5`)
+/// - `Personalizado`: `Icons.person_rounded` in sky blue (`14.5`)
+/// - `OPEN_FOOD_FACTS` / `WEB_SEARCH`: `Icons.public_rounded` in cyan (`14.5`)
+/// - `AI_ESTIMATE`: `Icons.auto_awesome` in amber (`15`)
+class NutritionSourceHomeIcon extends StatelessWidget {
+  final NutritionDataSource source;
+  final bool isRecipe;
+
+  const NutritionSourceHomeIcon({
+    super.key,
+    required this.source,
+    this.isRecipe = false,
+  });
+
+  static ({IconData icon, Color color, double size, String tooltip}) resolve({
+    required NutritionDataSource source,
+    required bool isRecipe,
+  }) {
+    if (isRecipe) {
+      return (
+        icon: Icons.menu_book_rounded,
+        color: FoodBadgeStyle.recipeColor,
+        size: 14.5,
+        tooltip: 'Receita personalizada',
+      );
+    }
+    switch (source) {
+      case NutritionDataSource.taco:
+        return (
+          icon: Icons.verified_rounded,
+          color: FoodBadgeStyle.tacoColor,
+          size: 15.0,
+          tooltip: 'Base TACO verificada',
+        );
+      case NutritionDataSource.custom:
+        return (
+          icon: Icons.person_rounded,
+          color: FoodBadgeStyle.customColor,
+          size: 14.5,
+          tooltip: 'Alimento personalizado',
+        );
+      case NutritionDataSource.openFoodFacts:
+      case NutritionDataSource.webSearch:
+        return (
+          icon: Icons.public_rounded,
+          color: FoodBadgeStyle.externalCyan,
+          size: 14.5,
+          tooltip: 'Fonte externa',
+        );
+      case NutritionDataSource.aiEstimate:
+        return (
+          icon: Icons.auto_awesome,
+          color: FoodBadgeStyle.aiAmber,
+          size: 15.0,
+          tooltip: 'Estimativa IA',
+        );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final spec = resolve(source: source, isRecipe: isRecipe);
+    return Tooltip(
+      message: spec.tooltip,
+      child: Semantics(
+        label: spec.tooltip,
+        child: Icon(
+          spec.icon,
+          size: spec.size,
+          color: spec.color.withValues(alpha: 0.90),
+        ),
+      ),
+    );
+  }
+}
+
 /// Neutral gray temporal status pill ("Recente") with subtle border that never
 /// competes visually with TACO's verified green badge.
 class RecentStatusBadge extends StatelessWidget {
@@ -226,7 +305,7 @@ class CompactFoodTile extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(14, 10, hasActions ? 4 : 14, 10),
+          padding: EdgeInsets.fromLTRB(12, 10, hasActions ? 4 : 12, 10),
           child: Row(
             children: [
               Expanded(
@@ -250,18 +329,31 @@ class CompactFoodTile extends StatelessWidget {
                     // Line 2: Compact inline metadata (1 source badge + optional Recente + portion/yield)
                     Row(
                       children: [
-                        FoodSourceBadge.fromFoodItem(
-                          food,
-                          key: food.isRecipe
-                              ? Key('food_tile_recipe_badge_${food.id}')
-                              : Key('food_tile_source_badge_${food.id}'),
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                FoodSourceBadge.fromFoodItem(
+                                  food,
+                                  key: food.isRecipe
+                                      ? Key('food_tile_recipe_badge_${food.id}')
+                                      : Key(
+                                          'food_tile_source_badge_${food.id}',
+                                        ),
+                                ),
+                                if (isRecent) ...[
+                                  const SizedBox(width: 4),
+                                  const RecentStatusBadge(),
+                                ],
+                              ],
+                            ),
+                          ),
                         ),
-                        if (isRecent) ...[
-                          const SizedBox(width: 5),
-                          const RecentStatusBadge(),
-                        ],
-                        const SizedBox(width: 6),
-                        Expanded(
+                        const SizedBox(width: 5),
+                        Flexible(
                           child: Text(
                             '• ${_inlineMetaSuffix()}',
                             maxLines: 1,
@@ -294,7 +386,7 @@ class CompactFoodTile extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
@@ -303,7 +395,7 @@ class CompactFoodTile extends StatelessWidget {
                     '${food.kcalPer100g.round()}',
                     style: AppTheme.tabular(
                       TextStyle(
-                        fontSize: 16,
+                        fontSize: 15.5,
                         fontWeight: FontWeight.w800,
                         color: scheme.onSurface,
                         height: 1.1,
@@ -313,24 +405,27 @@ class CompactFoodTile extends StatelessWidget {
                   Text(
                     'kcal/100g',
                     style: TextStyle(
-                      fontSize: 10,
+                      fontSize: 9.5,
                       color: scheme.onSurfaceVariant,
                     ),
                   ),
                 ],
               ),
               if (hasActions)
-                PopupMenuButton<String>(
-                  key: Key('custom_food_menu_${food.id}'),
-                  tooltip: food.isRecipe
-                      ? 'Opções da receita'
-                      : 'Opções do alimento personalizado',
-                  padding: EdgeInsets.zero,
-                  icon: Icon(
-                    Icons.more_vert_rounded,
-                    size: 20,
-                    color: scheme.onSurfaceVariant,
-                  ),
+                SizedBox(
+                  width: 30,
+                  child: PopupMenuButton<String>(
+                    key: Key('custom_food_menu_${food.id}'),
+                    tooltip: food.isRecipe
+                        ? 'Opções da receita'
+                        : 'Opções do alimento personalizado',
+                    padding: EdgeInsets.zero,
+                    iconSize: 19,
+                    icon: Icon(
+                      Icons.more_vert_rounded,
+                      size: 19,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   onSelected: (value) {
                     if (value == 'edit') {
                       onEdit?.call();
@@ -365,6 +460,7 @@ class CompactFoodTile extends StatelessWidget {
                       ),
                     ),
                   ],
+                ),
                 ),
             ],
           ),
