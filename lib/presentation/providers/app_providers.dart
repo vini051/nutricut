@@ -350,21 +350,70 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
   }) async {
     final cleanBarcode = draft.barcode?.trim();
     final hasBarcode = cleanBarcode != null && cleanBarcode.isNotEmpty;
-    final reusableCustomId =
-        (draft.foodId != null &&
+    final cleanName = draft.name.trim();
+    final cleanBrand = draft.brand?.trim();
+
+    // Idempotent deduplication: reuse existing active custom food matching
+    // barcode (when non-empty) OR normalized name + compatible brand.
+    FoodItem? existingDuplicate;
+    if (hasBarcode) {
+      final byBarcode = await foodRepo.findByBarcode(cleanBarcode);
+      if (byBarcode != null &&
+          !byBarcode.isDeleted &&
+          byBarcode.isCustomSyncable) {
+        existingDuplicate = byBarcode;
+      }
+    }
+
+    if (existingDuplicate == null &&
+        draft.foodId != null &&
+        draft.foodId!.isNotEmpty &&
+        draft.nutritionSource == NutritionDataSource.custom) {
+      final byId = await foodRepo.findById(draft.foodId!);
+      if (byId != null && !byId.isDeleted && byId.isCustomSyncable) {
+        existingDuplicate = byId;
+      }
+    }
+
+    if (existingDuplicate == null && cleanName.isNotEmpty) {
+      final activeCustoms = await foodRepo.getCustomFoods(includeDeleted: false);
+      for (final existing in activeCustoms) {
+        if (existing.isRecipe) continue;
+        if (FoodRepositoryImpl.isSameNormalizedCustomFood(
+          existingName: existing.name,
+          existingBrand: existing.brand,
+          candidateName: cleanName,
+          candidateBrand: cleanBrand,
+        )) {
+          existingDuplicate = existing;
+          break;
+        }
+      }
+    }
+
+    final resolvedId = existingDuplicate?.id ??
+        ((draft.foodId != null &&
                 draft.foodId!.isNotEmpty &&
                 draft.nutritionSource == NutritionDataSource.custom)
             ? draft.foodId!
-            : 'custom_${_uuid.v4()}';
+            : 'custom_${_uuid.v4()}');
+    final resolvedBarcode = hasBarcode
+        ? cleanBarcode
+        : (existingDuplicate?.barcode?.trim().isNotEmpty == true
+            ? existingDuplicate!.barcode!.trim()
+            : null);
+    final resolvedBrand = (cleanBrand != null && cleanBrand.isNotEmpty)
+        ? cleanBrand
+        : existingDuplicate?.brand;
     final defaultServingG =
         (draft.grams.isFinite && draft.grams > 0) ? draft.grams : 100.0;
 
     final candidate = FoodItem(
-      id: reusableCustomId,
-      name: draft.name.trim(),
-      brand: draft.brand,
-      category: 'Meus Alimentos',
-      barcode: hasBarcode ? cleanBarcode : null,
+      id: resolvedId,
+      name: cleanName,
+      brand: resolvedBrand,
+      category: existingDuplicate?.category ?? 'Meus Alimentos',
+      barcode: resolvedBarcode,
       source: FoodSource.custom,
       kcalPer100g: draft.kcalPer100g,
       proteinPer100g: draft.proteinPer100g,
@@ -372,13 +421,16 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       fatPer100g: draft.fatPer100g,
       fiberPer100g: draft.fiberPer100g,
       defaultServingG: defaultServingG,
-      defaultServingLabel: draft.householdMeasureNote,
+      defaultServingLabel:
+          draft.householdMeasureNote ?? existingDuplicate?.defaultServingLabel,
+      aliases: existingDuplicate?.aliases,
       updatedAt: now,
+      syncedAt: existingDuplicate?.syncedAt,
     );
     await foodRepo.saveFood(candidate);
 
-    if (hasBarcode) {
-      final persisted = await foodRepo.findByBarcode(cleanBarcode);
+    if (resolvedBarcode != null) {
+      final persisted = await foodRepo.findByBarcode(resolvedBarcode);
       if (persisted != null) return persisted;
     }
     return candidate;

@@ -770,7 +770,7 @@ void main() {
           proteinPer100g: 15,
           carbsPer100g: 20,
           fatPer100g: 6,
-          nutritionSource: NutritionDataSource.aiEstimate,
+          nutritionSource: NutritionDataSource.openFoodFacts,
           canSaveAsCustomFood: true,
         );
         const item2 = DraftMealItem(

@@ -793,7 +793,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         tempId: const Uuid().v4(),
         source: 'barcode',
         canSaveAsCustomFood: isFromExternalOff,
-        saveAsCustomFood: false,
+        saveAsCustomFood: isFromExternalOff,
       );
 
       final confirmed = await ReviewItemsSheet.show(

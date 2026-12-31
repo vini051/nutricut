@@ -146,7 +146,8 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   @override
   void initState() {
     super.initState();
-    // Always enforce opt-in default (saveAsCustomFood == false unless explicitly set)
+    // Respect each DraftMealItem's asymmetric saveAsCustomFood state
+    // (true by default for OFF/WEB_SEARCH, false for AI_ESTIMATE/TACO/CUSTOM).
     _items = List<DraftMealItem>.from(widget.initialItems);
     _selectedMealType = widget.initialMealType;
     _mealChipKeys = {for (final type in MealType.values) type: GlobalKey()};
@@ -2026,6 +2027,7 @@ class _EditDraftMacrosSheetState extends State<_EditDraftMacrosSheet> {
         fiberPer100g: nextFiber,
         editedInReview: i.editedInReview || didModify,
         canSaveAsCustomFood: i.canSaveAsCustomFood || didModify,
+        saveAsCustomFood: didModify ? true : i.saveAsCustomFood,
       ),
     );
   }

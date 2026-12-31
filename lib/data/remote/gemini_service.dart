@@ -1697,15 +1697,22 @@ Regras obrigatórias:
   }) {
     final items = <DraftMealItem>[];
 
-    // Index all returned TACO & CUSTOM candidates by ID for strict badge integrity
+    // Index all returned candidates by ID for strict badge integrity & metadata passthrough
     final tacoById = <String, NutritionLookupCandidate>{};
     final customById = <String, NutritionLookupCandidate>{};
+    final externalById = <String, NutritionLookupCandidate>{};
     for (final qr in queryResults) {
       for (final c in qr.localCandidates) {
         if (c.source == NutritionDataSource.taco) {
           tacoById[c.id] = c;
         } else if (c.source == NutritionDataSource.custom) {
           customById[c.id] = c;
+        }
+      }
+      for (final c in qr.candidates) {
+        if (c.source == NutritionDataSource.openFoodFacts ||
+            c.source == NutritionDataSource.webSearch) {
+          externalById[c.id] = c;
         }
       }
     }
@@ -1740,6 +1747,8 @@ Regras obrigatórias:
       );
 
       String? resolvedFoodId;
+      String? resolvedBrand;
+      String? resolvedBarcode;
       if (nutritionSource == NutritionDataSource.taco) {
         // Strict TACO badge integrity: never allow a commercial brand name not
         // present in TACO to carry a TACO badge. Either preserve the authentic
@@ -1783,16 +1792,29 @@ Regras obrigatórias:
         }
       } else if (nutritionSource == NutritionDataSource.custom) {
         if (matchedId != null && customById.containsKey(matchedId)) {
-          resolvedFoodId = matchedId;
+          final matchedCustom = customById[matchedId]!;
+          resolvedFoodId = matchedCustom.id;
+          resolvedBrand = matchedCustom.brand;
+          resolvedBarcode = matchedCustom.barcode;
         } else {
           final normItemName = TextNormalizer.normalize(name);
           for (final alt in attachedAlternatives) {
             if (alt.source == NutritionDataSource.custom &&
                 TextNormalizer.normalize(alt.name) == normItemName) {
               resolvedFoodId = alt.id;
+              resolvedBrand = alt.brand;
+              resolvedBarcode = alt.barcode;
               break;
             }
           }
+        }
+      } else if (nutritionSource == NutritionDataSource.openFoodFacts) {
+        final matchedOff =
+            matchedId != null ? externalById[matchedId] : null;
+        if (matchedOff != null &&
+            matchedOff.source == NutritionDataSource.openFoodFacts) {
+          resolvedBrand = matchedOff.brand;
+          resolvedBarcode = matchedOff.barcode;
         }
       }
 
@@ -1806,6 +1828,8 @@ Regras obrigatórias:
           tempId: _uuid.v4(),
           foodId: resolvedFoodId,
           name: name,
+          brand: resolvedBrand,
+          barcode: resolvedBarcode,
           grams: grams,
           kcalPer100g: _safeDouble(raw['kcal_per_100g']),
           proteinPer100g: _safeDouble(raw['protein_per_100g']),
@@ -1816,7 +1840,7 @@ Regras obrigatórias:
           source: inputSource,
           nutritionSource: nutritionSource,
           canSaveAsCustomFood: isExternalSource,
-          saveAsCustomFood: false,
+          saveAsCustomFood: nutritionSource.defaultSaveToBase,
           alternatives: attachedAlternatives,
         ),
       );

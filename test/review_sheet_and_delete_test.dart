@@ -1041,7 +1041,7 @@ void main() {
     );
 
     testWidgets(
-      'with 1 eligible external item (barcode/label), tapping Só salvar na base (1) works without switch ON and returns saveToCatalogOnly=true',
+      'with 1 OPEN_FOOD_FACTS barcode item, switch starts ON and Só salvar na base (1) saves directly; turning switch OFF hides the button',
       (tester) async {
         final barcodeItem = DraftMealItem(
           tempId: 'off-barcode-1',
@@ -1056,7 +1056,6 @@ void main() {
           source: 'barcode',
           nutritionSource: NutritionDataSource.openFoodFacts,
           canSaveAsCustomFood: true,
-          saveAsCustomFood: false,
         );
 
         ReviewConfirmResult? result;
@@ -1087,14 +1086,28 @@ void main() {
         await tester.tap(find.text('Abrir Barcode'));
         await tester.pumpAndSettle();
 
-        // Switch starts OFF
+        // OPEN_FOOD_FACTS switch starts ON by default
         final optInSwitch = tester.widget<Switch>(
           find.byKey(const Key('review_save_item_off-barcode-1')),
         );
-        expect(optInSwitch.value, isFalse);
+        expect(optInSwitch.value, isTrue);
 
         // Secondary button shows (1) directly
         expect(find.text('Só salvar na base (1)'), findsOneWidget);
+
+        // Turning switch OFF hides the button coherently (N == 0)
+        await tester.tap(find.byKey(const Key('review_save_item_off-barcode-1')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('review_save_catalog_only_button')),
+          findsNothing,
+        );
+
+        // Turning switch back ON restores Só salvar na base (1) and saves cleanly
+        await tester.tap(find.byKey(const Key('review_save_item_off-barcode-1')));
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (1)'), findsOneWidget);
+
         await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
         await tester.pumpAndSettle();
 
@@ -1162,7 +1175,7 @@ void main() {
     );
 
     testWidgets(
-      'with 2+ eligible items, counter (N) dynamically tracks switch selection and falls back to all eligible when none switched ON',
+      'with 2+ eligible items, counter (N) strictly reflects switches ON and hides when N == 0',
       (tester) async {
         final ext1 = DraftMealItem(
           tempId: 'ext-1',
@@ -1202,8 +1215,8 @@ void main() {
           canSaveAsCustomFood: false,
         );
 
-        ReviewConfirmResult? allResult;
-        ReviewConfirmResult? selectedResult;
+        ReviewConfirmResult? defaultResult;
+        ReviewConfirmResult? bothResult;
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1215,23 +1228,23 @@ void main() {
                   children: [
                     FilledButton(
                       onPressed: () async {
-                        allResult = await ReviewItemsSheet.show(
+                        defaultResult = await ReviewItemsSheet.show(
                           context,
                           items: [ext1, ext2, intactTaco],
                           mealType: MealType.lunch,
                         );
                       },
-                      child: const Text('Abrir Todos'),
+                      child: const Text('Abrir Padrão'),
                     ),
                     FilledButton(
                       onPressed: () async {
-                        selectedResult = await ReviewItemsSheet.show(
+                        bothResult = await ReviewItemsSheet.show(
                           context,
                           items: [ext1, ext2, intactTaco],
                           mealType: MealType.lunch,
                         );
                       },
-                      child: const Text('Abrir Selecionado'),
+                      child: const Text('Abrir Ambos'),
                     ),
                   ],
                 ),
@@ -1240,34 +1253,55 @@ void main() {
           ),
         );
 
-        // Case 1: No switches ON -> shows (2) and saves both eligible items (excludes intact TACO)
-        await tester.tap(find.text('Abrir Todos'));
-        await tester.pumpAndSettle();
-        expect(find.text('Só salvar na base (2)'), findsOneWidget);
-
-        await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
-        await tester.pumpAndSettle();
-        expect(allResult, isNotNull);
-        expect(allResult!.saveToCatalogOnly, isTrue);
-        expect(
-          allResult!.items.map((e) => e.tempId).toSet(),
-          {'ext-1', 'ext-2'},
-        );
-
-        // Case 2: Toggle switch ON on ext-1 -> live count updates from (2) to (1) and saves ONLY ext-1!
-        await tester.tap(find.text('Abrir Selecionado'));
-        await tester.pumpAndSettle();
-        expect(find.text('Só salvar na base (2)'), findsOneWidget);
-
-        await tester.tap(find.byKey(const Key('review_save_item_ext-1')));
+        // Case 1: WEB_SEARCH starts ON, AI_ESTIMATE starts OFF -> shows (1) and saves ONLY ext-1
+        await tester.tap(find.text('Abrir Padrão'));
         await tester.pumpAndSettle();
         expect(find.text('Só salvar na base (1)'), findsOneWidget);
 
         await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
         await tester.pumpAndSettle();
-        expect(selectedResult, isNotNull);
-        expect(selectedResult!.saveToCatalogOnly, isTrue);
-        expect(selectedResult!.items.map((e) => e.tempId).toList(), ['ext-1']);
+        expect(defaultResult, isNotNull);
+        expect(defaultResult!.saveToCatalogOnly, isTrue);
+        expect(defaultResult!.items.map((e) => e.tempId).toList(), ['ext-1']);
+
+        // Case 2: Turning ext-1 OFF hides the button (N == 0); turning both ON shows (2) and saves both
+        await tester.tap(find.text('Abrir Ambos'));
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (1)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('review_save_item_ext-1')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('review_save_catalog_only_button')),
+          findsNothing,
+        );
+
+        await tester.tap(find.byKey(const Key('review_save_item_ext-1')));
+        await tester.pumpAndSettle();
+        final ext2Switch = find.byKey(const Key('review_save_item_ext-2'));
+        await tester.scrollUntilVisible(
+          ext2Switch,
+          150,
+          scrollable: find
+              .descendant(
+                of: find.byType(ListView),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(ext2Switch);
+        await tester.pumpAndSettle();
+        expect(find.text('Só salvar na base (2)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('review_save_catalog_only_button')));
+        await tester.pumpAndSettle();
+        expect(bothResult, isNotNull);
+        expect(bothResult!.saveToCatalogOnly, isTrue);
+        expect(
+          bothResult!.items.map((e) => e.tempId).toSet(),
+          {'ext-1', 'ext-2'},
+        );
       },
     );
   });
