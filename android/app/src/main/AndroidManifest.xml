@@ -15,7 +15,7 @@
 
     <!-- allowBackup=false prevents stale Android Keystore alias errors after cloud restore -->
     <application
-        android:label="NutriCut"
+        android:label="${appName}"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
