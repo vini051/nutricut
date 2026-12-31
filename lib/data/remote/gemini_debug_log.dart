@@ -30,6 +30,8 @@ class GeminiDebugLogEntry {
   final String? verbatimTranscript;
   final List<GeminiToolCallTrace> toolTraces;
   final List<String> cascadeTraces;
+  final bool hasTextContext;
+  final bool hasAudioContext;
   final String requestPayloadJson;
   final int? statusCode;
   final String? rawResponseBody;
@@ -46,6 +48,8 @@ class GeminiDebugLogEntry {
     this.verbatimTranscript,
     this.toolTraces = const [],
     this.cascadeTraces = const [],
+    this.hasTextContext = false,
+    this.hasAudioContext = false,
     required this.requestPayloadJson,
     this.statusCode,
     this.rawResponseBody,

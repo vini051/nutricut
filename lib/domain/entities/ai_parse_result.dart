@@ -454,6 +454,10 @@ class PendingAiInput {
   final String? mimeType;
   final Duration? audioDuration;
   final String? textDescription;
+  final String? textContext;
+  final Uint8List? contextAudioBytes;
+  final String? contextAudioMimeType;
+  final Duration? contextAudioDuration;
   final String? initialBarcode;
   final String errorMessage;
   final DateTime failedAt;
@@ -465,12 +469,22 @@ class PendingAiInput {
     this.mimeType,
     this.audioDuration,
     this.textDescription,
+    this.textContext,
+    this.contextAudioBytes,
+    this.contextAudioMimeType,
+    this.contextAudioDuration,
     this.initialBarcode,
     required this.errorMessage,
     required this.failedAt,
   });
 
   bool get isRecipeMode => targetMode == PendingAiTargetMode.recipe;
+
+  bool get hasTextContext =>
+      textContext != null && textContext!.trim().isNotEmpty;
+
+  bool get hasAudioContext =>
+      contextAudioBytes != null && contextAudioBytes!.isNotEmpty;
 
   String get inputSummaryLabel {
     switch (kind) {
@@ -484,9 +498,15 @@ class PendingAiInput {
             : '$prefix preservado';
       case PendingAiInputKind.dishPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
+        final ctxTags = <String>[
+          if (hasTextContext) 'texto',
+          if (hasAudioContext) 'áudio',
+        ];
+        final ctxSuffix =
+            ctxTags.isNotEmpty ? ' + ${ctxTags.join(' + ')}' : '';
         return kb > 0
-            ? 'Foto do prato ($kb KB) preservada'
-            : 'Foto do prato preservada';
+            ? 'Foto do prato ($kb KB$ctxSuffix) preservada'
+            : 'Foto do prato$ctxSuffix preservada';
       case PendingAiInputKind.labelPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
         return kb > 0
@@ -528,6 +548,7 @@ NutritionDataSource resolveNutritionSourceForLog(
     case 'taco':
       return NutritionDataSource.taco;
     case 'custom':
+    case 'recipe':
       return NutritionDataSource.custom;
     case 'barcode':
     case 'open_food_facts':

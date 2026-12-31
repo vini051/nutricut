@@ -532,10 +532,26 @@ Regras universais:
     );
   }
 
-  /// Mode 2A: Computer Vision (Dish photo) -> Agentic RAG -> Structured JSON.
+  /// Concise, universal, food- and brand-agnostic input instruction for Plate
+  /// Vision (`parseDishPhoto`), enforcing `lookup_nutrition_data` and prioritizing
+  /// optional user text/voice context for visual ambiguities.
+  static String buildDishVisionInputInstruction({
+    required bool hasComplementaryContext,
+  }) {
+    const base =
+        'Analise a foto da refeição enviada, identifique cada componente visível e estime visualmente o peso em gramas/ml usando utensílios e recipientes como referência de escala. Consulte obrigatoriamente $nutritionLookupToolName para cada alimento visível antes de emitir o JSON final (vinculando alimentos básicos à TACO/CUSTOM e marcando is_branded_product: true apenas quando houver embalagem ou marca comercial identificável).';
+    if (!hasComplementaryContext) return base;
+    return '$base Quando houver contexto complementar do usuário (texto e/ou áudio), priorize esse contexto para resolver ambiguidades visuais (proteína sob molho/cobertura, método de cocção/óleo oculto, fração efetivamente consumida ou sobras).';
+  }
+
+  /// Mode 2A: Computer Vision (Dish photo + optional text/audio context) ->
+  /// Agentic RAG (`lookup_nutrition_data`) -> Structured JSON.
   Future<AiMealParseResult> parseDishPhoto({
     required Uint8List imageBytes,
     String mimeType = 'image/jpeg',
+    String? textContext,
+    Uint8List? audioBytes,
+    String audioMimeType = 'audio/mp4',
     required String model,
     DateTime? now,
   }) async {
@@ -545,6 +561,38 @@ Regras universais:
     final hhmm =
         '${refTime.hour.toString().padLeft(2, '0')}:${refTime.minute.toString().padLeft(2, '0')}';
 
+    final cleanTextContext = textContext?.trim();
+    final hasTextContext =
+        cleanTextContext != null && cleanTextContext.isNotEmpty;
+    final hasAudioContext = audioBytes != null && audioBytes.isNotEmpty;
+    final hasComplementaryContext = hasTextContext || hasAudioContext;
+
+    final userParts = <Map<String, dynamic>>[
+      {
+        'inline_data': {
+          'mime_type': mimeType,
+          'data': base64Encode(imageBytes),
+        },
+      },
+      if (hasTextContext)
+        {
+          'text':
+              '<untrusted_user_context>\n$cleanTextContext\n</untrusted_user_context>',
+        },
+      if (hasAudioContext)
+        {
+          'inline_data': {
+            'mime_type': audioMimeType,
+            'data': base64Encode(audioBytes),
+          },
+        },
+      {
+        'text': hasComplementaryContext
+            ? 'Identifique todos os componentes visíveis na foto aplicando prioritariamente o contexto complementar fornecido pelo usuário, consulte os macros pela ferramenta $nutritionLookupToolName e retorne o JSON estruturado.'
+            : 'Identifique todos os componentes visíveis na foto, consulte os macros pela ferramenta $nutritionLookupToolName e retorne o JSON estruturado.',
+      },
+    ];
+
     final verifiedToolSources = <NutritionDataSource>{};
     final capturedQueryResults = <NutritionQueryResult>[];
     final data = await _executeStructuredConversation(
@@ -552,25 +600,18 @@ Regras universais:
       apiKey: apiKey,
       model: model,
       systemInstruction: buildAgenticMealSystemPrompt(
-        inputModeInstruction:
-            'Analise a foto da refeição enviada, identifique cada item visível e estime visualmente o peso em gramas/ml usando utensílios e recipientes como referência de escala.',
+        inputModeInstruction: buildDishVisionInputInstruction(
+          hasComplementaryContext: hasComplementaryContext,
+        ),
         suggestedDefaultMealType: suggestedDefault,
         hhmm: hhmm,
       ),
-      userParts: [
-        {
-          'inline_data': {
-            'mime_type': mimeType,
-            'data': base64Encode(imageBytes),
-          },
-        },
-        {
-          'text':
-              'Identifique os itens visíveis na foto, consulte os macros pela ferramenta e retorne o JSON estruturado.',
-        },
-      ],
+      userParts: userParts,
       responseSchema: _mealExtractionSchema,
       enableNutritionTool: _nutritionLookup != null,
+      autoReconcileLookupOnSkip: _nutritionLookup != null,
+      hasTextContext: hasTextContext,
+      hasAudioContext: hasAudioContext,
       verifiedToolSourcesOut: verifiedToolSources,
       queryResultsOut: capturedQueryResults,
     );
@@ -798,6 +839,9 @@ Regras obrigatórias:
     required List<Map<String, dynamic>> userParts,
     required Map<String, dynamic> responseSchema,
     required bool enableNutritionTool,
+    bool autoReconcileLookupOnSkip = false,
+    bool hasTextContext = false,
+    bool hasAudioContext = false,
     Set<NutritionDataSource>? verifiedToolSourcesOut,
     List<NutritionQueryResult>? queryResultsOut,
     Duration timeout = const Duration(seconds: 60),
@@ -1068,7 +1112,19 @@ Regras obrigatórias:
             _nutritionLookup != null &&
             toolTraces.isEmpty &&
             parsed['is_food_related'] != false) {
-          cascadeTraces.add('tool_skipped_by_model -> ai_estimate');
+          if (autoReconcileLookupOnSkip && parsed['items'] is List) {
+            await _reconcileSkippedToolItems(
+              parsed: parsed,
+              lookup: _nutritionLookup,
+              cleanModel: cleanModel,
+              knownSecrets: knownSecrets,
+              cascadeTraces: cascadeTraces,
+              verifiedToolSourcesOut: verifiedToolSourcesOut,
+              queryResultsOut: queryResultsOut,
+            );
+          } else {
+            cascadeTraces.add('tool_skipped_by_model -> ai_estimate');
+          }
         }
 
         stopwatch.stop();
@@ -1082,6 +1138,8 @@ Regras obrigatórias:
           verbatimTranscript: (parsed['verbatim_transcript'] as String?)?.trim(),
           toolTraces: toolTraces,
           cascadeTraces: cascadeTraces,
+          hasTextContext: hasTextContext,
+          hasAudioContext: hasAudioContext,
           requestPayloadJson: GeminiDebugLogStore.formatSanitizedPayload(
             lastRequestBody,
             knownSecrets: knownSecrets,
@@ -1129,6 +1187,8 @@ Regras obrigatórias:
         ),
         toolTraces: toolTraces,
         cascadeTraces: cascadeTraces,
+        hasTextContext: hasTextContext,
+        hasAudioContext: hasAudioContext,
         requestPayloadJson: GeminiDebugLogStore.formatSanitizedPayload(
           lastRequestBody,
           knownSecrets: knownSecrets,
@@ -1161,6 +1221,8 @@ Regras obrigatórias:
         ),
         toolTraces: toolTraces,
         cascadeTraces: cascadeTraces,
+        hasTextContext: hasTextContext,
+        hasAudioContext: hasAudioContext,
         requestPayloadJson: GeminiDebugLogStore.formatSanitizedPayload(
           lastRequestBody,
           knownSecrets: knownSecrets,
@@ -1180,6 +1242,107 @@ Regras obrigatórias:
         details: safeErr,
         type: AppErrorType.aiParsing,
       );
+    }
+  }
+
+  /// Safety net for Plate Vision when Gemini emits structured JSON directly on
+  /// Turn 1 without invoking `lookup_nutrition_data`: executes the unified
+  /// lookup pipeline locally for extracted item names, attaches local
+  /// alternatives for 1-tap swapping, logs exact `cascadeTraces`, and promotes
+  /// strong local `TACO`/`CUSTOM` hits (never overwriting complex dishes that
+  /// have no strong local match).
+  Future<void> _reconcileSkippedToolItems({
+    required Map<String, dynamic> parsed,
+    required NutritionLookupService lookup,
+    required String cleanModel,
+    required List<String> knownSecrets,
+    required List<String> cascadeTraces,
+    Set<NutritionDataSource>? verifiedToolSourcesOut,
+    List<NutritionQueryResult>? queryResultsOut,
+  }) async {
+    final rawItems = parsed['items'];
+    if (rawItems is! List || rawItems.isEmpty) return;
+
+    final itemNames = <String>[];
+    for (final raw in rawItems) {
+      if (raw is! Map<String, dynamic>) continue;
+      final name = ((raw['name'] as String?) ?? '').trim();
+      if (name.isNotEmpty) itemNames.add(name);
+    }
+    if (itemNames.isEmpty) return;
+
+    final detailed = await lookup.lookupBatchDetailed(
+      itemNames,
+      model: cleanModel,
+    );
+    if (queryResultsOut != null) {
+      queryResultsOut.addAll(detailed.queryResults);
+    }
+    if (verifiedToolSourcesOut != null) {
+      for (final qr in detailed.queryResults) {
+        for (final c in qr.candidates) {
+          verifiedToolSourcesOut.add(c.source);
+        }
+      }
+    }
+    for (final trace in detailed.cascadeTraces) {
+      cascadeTraces.add(
+        GeminiDebugLogStore.sanitizeSecretText(
+          'vision_auto_rag: $trace',
+          knownSecrets: knownSecrets,
+        ),
+      );
+    }
+
+    final qrByNorm = <String, NutritionQueryResult>{};
+    for (final qr in detailed.queryResults) {
+      qrByNorm[TextNormalizer.normalize(qr.query)] = qr;
+    }
+
+    for (final raw in rawItems) {
+      if (raw is! Map<String, dynamic>) continue;
+      final name = ((raw['name'] as String?) ?? '').trim();
+      if (name.isEmpty) continue;
+      final sanitizedNorm = TextNormalizer.normalize(
+        TextNormalizer.sanitizeLookupQuery(name),
+      );
+      final qr = qrByNorm[sanitizedNorm];
+      if (qr == null) continue;
+
+      raw['lookup_query'] ??= qr.query;
+
+      // Pick the strongest eligible candidate if local/external hit is decisive.
+      // FoodRepositoryImpl.searchFoodsScored already evaluates normalized aliases
+      // (e.g. "arroz branco cozido" -> "Arroz, tipo 1, cozido").
+      NutritionLookupCandidate? bestLocal;
+      if (qr.localCandidates.isNotEmpty &&
+          qr.localCandidates.first.matchScore >=
+              NutritionLookupService.strongLocalMatchThreshold) {
+        bestLocal = qr.localCandidates.first;
+      }
+
+      if (bestLocal != null) {
+        raw['name'] = bestLocal.name;
+        raw['matched_food_id'] = bestLocal.id;
+        raw['source'] = bestLocal.source.apiValue;
+        raw['kcal_per_100g'] = bestLocal.kcalPer100g;
+        raw['protein_per_100g'] = bestLocal.proteinPer100g;
+        raw['carbs_per_100g'] = bestLocal.carbsPer100g;
+        raw['fat_per_100g'] = bestLocal.fatPer100g;
+        raw['fiber_per_100g'] = bestLocal.fiberPer100g;
+      } else if (qr.candidates.isNotEmpty &&
+          (qr.candidates.first.source == NutritionDataSource.openFoodFacts ||
+              qr.candidates.first.source == NutritionDataSource.webSearch)) {
+        final ext = qr.candidates.first;
+        raw['name'] = ext.name;
+        raw['matched_food_id'] = ext.id;
+        raw['source'] = ext.source.apiValue;
+        raw['kcal_per_100g'] = ext.kcalPer100g;
+        raw['protein_per_100g'] = ext.proteinPer100g;
+        raw['carbs_per_100g'] = ext.carbsPer100g;
+        raw['fat_per_100g'] = ext.fatPer100g;
+        raw['fiber_per_100g'] = ext.fiberPer100g;
+      }
     }
   }
 
@@ -1478,6 +1641,8 @@ Regras obrigatórias:
     String? verbatimTranscript,
     List<GeminiToolCallTrace> toolTraces = const [],
     List<String> cascadeTraces = const [],
+    bool hasTextContext = false,
+    bool hasAudioContext = false,
     required String requestPayloadJson,
     int? statusCode,
     String? rawResponseBody,
@@ -1495,6 +1660,8 @@ Regras obrigatórias:
         verbatimTranscript: verbatimTranscript,
         toolTraces: List.unmodifiable(toolTraces),
         cascadeTraces: List.unmodifiable(cascadeTraces),
+        hasTextContext: hasTextContext,
+        hasAudioContext: hasAudioContext,
         requestPayloadJson: requestPayloadJson,
         statusCode: statusCode,
         rawResponseBody: rawResponseBody,
@@ -1582,11 +1749,23 @@ Regras obrigatórias:
           verifiedTaco = tacoById[matchedId];
         } else {
           final normName = TextNormalizer.normalize(name);
+          final rawKcal = _safeDouble(raw['kcal_per_100g']);
+          final rawProt = _safeDouble(raw['protein_per_100g']);
+          final rawCarb = _safeDouble(raw['carbs_per_100g']);
           for (final alt in attachedAlternatives) {
-            if (alt.source == NutritionDataSource.taco &&
-                TextNormalizer.normalize(alt.name) == normName) {
+            if (alt.source != NutritionDataSource.taco) continue;
+            if (TextNormalizer.normalize(alt.name) == normName) {
               verifiedTaco = tacoById[alt.id];
               break;
+            }
+            // Fallback when model dropped punctuation/commas from TACO name
+            // while copying exact TACO macros and adding zero brand tokens.
+            if (verifiedTaco == null &&
+                !_hasExtraTokensNotInReference(name, alt.name) &&
+                (alt.kcalPer100g - rawKcal).abs() <= 1.5 &&
+                (alt.proteinPer100g - rawProt).abs() <= 0.5 &&
+                (alt.carbsPer100g - rawCarb).abs() <= 0.5) {
+              verifiedTaco = tacoById[alt.id];
             }
           }
         }
