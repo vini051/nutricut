@@ -223,6 +223,16 @@ class OffNutritionValidator {
     'peanut': ['amendoim', 'pacoca'],
     'hazelnut': ['avela'],
     'dessert': ['sobremesa', 'pudim', 'doce'],
+    'energy': ['energetico', 'energetica'],
+    'drink': ['bebida', 'energetico', 'refrigerante', 'suco'],
+    'beverage': ['bebida', 'energetico', 'refrigerante', 'suco'],
+    'isotonic': ['isotonico', 'bebida'],
+    'sport': ['isotonico', 'energetico', 'proteico'],
+    'licorice': ['regaliz', 'bala', 'doce'],
+    'liquorice': ['regaliz', 'bala', 'doce'],
+    'gummy': ['bala', 'gelatina', 'doce'],
+    'gummies': ['bala', 'gelatina', 'doce'],
+    'jelly': ['gelatina', 'geleia', 'bala'],
   };
 
   /// Commercial/style adjectives that must NOT count alone as category proof

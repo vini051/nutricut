@@ -2456,6 +2456,200 @@ void main() {
           expect(debugStore.entries.first.toolTraces.length, 1);
         },
       );
+
+      test(
+        'OffNutritionValidator.matchesQueryCategory accepts beverage/energy-drink synonyms while rejecting divergent categories',
+        () {
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'energetico monster',
+              productName: 'Monster Energy',
+              brands: 'Monster',
+              queryBrand: 'Monster',
+              categoriesTags: const ['en:beverages', 'en:energy-drinks'],
+            ),
+            isTrue,
+          );
+          expect(
+            OffNutritionValidator.matchesQueryCategory(
+              query: 'energetico monster',
+              productName: 'Monster Barra de Cereal',
+              brands: 'Monster',
+              queryBrand: 'Monster',
+              categoriesTags: const ['en:cereals', 'en:biscuits'],
+            ),
+            isFalse,
+          );
+        },
+      );
+
+      test(
+        'Mixed meal (resolved TACO + branded item with OFF 503 & WEB_SEARCH 429) triggers hasAllExternalsUnavailable and finishes in 2 Gemini calls without tools on Turn 2',
+        () async {
+          final appDb = await createInMemoryDb();
+          addTearDown(appDb.close);
+          final foodRepo = FoodRepositoryImpl(appDb);
+          final debugStore = GeminiDebugLogStore();
+
+          final offClient = MockClient(
+            (_) async => http.Response('Service Unavailable', 503),
+          );
+          final webClient = MockClient(
+            (_) async => http.Response(
+              jsonEncode({
+                'error': {
+                  'code': 429,
+                  'status': 'RESOURCE_EXHAUSTED',
+                },
+              }),
+              429,
+            ),
+          );
+
+          final lookup = NutritionLookupService(
+            foodRepo: foodRepo,
+            openFoodFacts: OpenFoodFactsService(client: offClient),
+            webSearch: GeminiWebNutritionSearchService(
+              secureStorage: _FakeSecureStorage(),
+              client: webClient,
+              delayFn: (_) async {},
+            ),
+          );
+
+          // Direct batch assertion: 1 TACO hit + 1 unavailable branded item
+          final directBatch = await lookup.lookupBatchDetailed(
+            const ['arroz branco cozido'],
+            structuredQueries: const [
+              NutritionLookupQuery(
+                query: 'arroz branco cozido',
+                isBrandedProduct: false,
+              ),
+              NutritionLookupQuery(
+                query: 'doce industrializado marcaomega',
+                isBrandedProduct: true,
+                brand: 'MarcaOmega',
+              ),
+            ],
+          );
+          expect(directBatch.queryResults.first.candidates, isNotEmpty);
+          expect(directBatch.queryResults.last.externalLookupStatus, 'unavailable');
+          expect(directBatch.hasAllExternalsUnavailable, isTrue);
+
+          lookup.resetCircuitBreakers();
+
+          var geminiCalls = 0;
+          bool? turn2HadToolsField;
+
+          final geminiMock = MockClient((request) async {
+            geminiCalls++;
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (geminiCalls == 1) {
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'content': {
+                        'role': 'model',
+                        'parts': [
+                          {
+                            'functionCall': {
+                              'id': 'fc_taco_1',
+                              'name': 'lookup_nutrition_data',
+                              'args': {
+                                'queries': ['arroz branco cozido'],
+                                'is_branded_product': false,
+                              },
+                            },
+                          },
+                          {
+                            'functionCall': {
+                              'id': 'fc_brand_unavail_1',
+                              'name': 'lookup_nutrition_data',
+                              'args': {
+                                'queries': ['doce industrializado marcaomega'],
+                                'is_branded_product': true,
+                                'brand': 'MarcaOmega',
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+
+            turn2HadToolsField = body.containsKey('tools');
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text': jsonEncode({
+                            'verbatim_transcript':
+                                '100g arroz branco cozido e 30g doce MarcaOmega',
+                            'is_food_related': true,
+                            'suggested_meal_type': 'lunch',
+                            'items': [
+                              {
+                                'name': 'Arroz, tipo 1, cozido',
+                                'lookup_query': 'arroz branco cozido',
+                                'estimated_grams': 100,
+                                'source': 'TACO',
+                                'kcal_per_100g': 128.0,
+                                'protein_per_100g': 2.5,
+                                'carbs_per_100g': 28.1,
+                                'fat_per_100g': 0.2,
+                                'fiber_per_100g': 1.6,
+                              },
+                              {
+                                'name': 'Doce MarcaOmega',
+                                'lookup_query': 'doce industrializado marcaomega',
+                                'estimated_grams': 30,
+                                'source': 'AI_ESTIMATE',
+                                'kcal_per_100g': 380.0,
+                                'protein_per_100g': 5.0,
+                                'carbs_per_100g': 65.0,
+                                'fat_per_100g': 11.0,
+                                'fiber_per_100g': 1.0,
+                              },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final service = GeminiService(
+            secureStorage: _FakeSecureStorage(),
+            nutritionLookup: lookup,
+            client: geminiMock,
+            debugLogStore: debugStore,
+            delayFn: (_) async {},
+          );
+
+          final parsed = await service.parseTextMealFallback(
+            description: '100g arroz branco cozido e 30g doce MarcaOmega',
+            model: 'gemini-3.5-flash-lite',
+          );
+
+          expect(geminiCalls, 2);
+          expect(turn2HadToolsField, isFalse);
+          expect(parsed.items.length, 2);
+          expect(parsed.items.first.nutritionSource, NutritionDataSource.taco);
+          expect(parsed.items.last.nutritionSource, NutritionDataSource.aiEstimate);
+        },
+      );
     },
   );
 }

@@ -131,12 +131,17 @@ class NutritionBatchLookupResult {
       .where((t) => t.isNotEmpty)
       .toList(growable: false);
 
-  /// True when every query in the batch required external lookup and failed
-  /// due to infrastructure/quota unavailability (circuit open, 503, 429,
-  /// timeout), signaling the Gemini tool loop to stop issuing synonym retries.
+  /// True when at least one query required external lookup and failed due to
+  /// infrastructure/quota unavailability (circuit open, 503, 429, timeout), AND
+  /// every other query in the batch either is also unavailable or already has
+  /// candidates, signaling the Gemini tool loop to stop issuing synonym retries.
   bool get hasAllExternalsUnavailable =>
       queryResults.isNotEmpty &&
-      queryResults.every((r) => r.externalLookupStatus == 'unavailable');
+      queryResults.any((r) => r.externalLookupStatus == 'unavailable') &&
+      queryResults.every(
+        (r) =>
+            r.externalLookupStatus == 'unavailable' || r.candidates.isNotEmpty,
+      );
 }
 
 /// Unified Local Retrieval + Hardened External Cascade engine backing Gemini's

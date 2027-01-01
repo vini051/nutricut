@@ -996,8 +996,8 @@ Regras obrigatórias:
           contents.add(preservedModelContent);
 
           final fnResponseParts = <Map<String, dynamic>>[];
+          final turnQueryResults = <NutritionQueryResult>[];
           var lookupCallsInTurn = 0;
-          var allLookupsUnavailableInTurn = true;
 
           for (final part in functionCallParts) {
             final fnCall = part['functionCall'] as Map<String, dynamic>;
@@ -1038,9 +1038,7 @@ Regras obrigatórias:
                 structuredQueries: structuredQueries,
               );
               toolOutput = detailed.toolPayload;
-              if (!detailed.hasAllExternalsUnavailable) {
-                allLookupsUnavailableInTurn = false;
-              }
+              turnQueryResults.addAll(detailed.queryResults);
               for (final trace in detailed.cascadeTraces) {
                 cascadeTraces.add(
                   GeminiDebugLogStore.sanitizeSecretText(
@@ -1060,7 +1058,6 @@ Regras obrigatórias:
                 }
               }
             } else {
-              allLookupsUnavailableInTurn = false;
               toolOutput = {
                 'error': 'Ferramenta desconhecida: $fnName',
               };
@@ -1090,10 +1087,17 @@ Regras obrigatórias:
             fnResponseParts.add({'functionResponse': fnRespPayload});
           }
 
-          // Hard anti-retry-storm guard: if an entire lookup round missed
-          // locally and both external services are unavailable/circuit-open,
-          // stop offering tools on the next turn so Gemini finalizes directly.
-          if (lookupCallsInTurn > 0 && allLookupsUnavailableInTurn) {
+          // Hard anti-retry-storm guard (single or parallel mixed-meal calls):
+          // if at least one lookup reported external_lookup_status="unavailable"
+          // and every other lookup in the turn already has candidates (or is
+          // also unavailable), stop offering tools on the next turn.
+          if (lookupCallsInTurn > 0 &&
+              turnQueryResults.any((r) => r.externalLookupStatus == 'unavailable') &&
+              turnQueryResults.every(
+                (r) =>
+                    r.externalLookupStatus == 'unavailable' ||
+                    r.candidates.isNotEmpty,
+              )) {
             externalProvidersExhausted = true;
           }
 
