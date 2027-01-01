@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:nutricut/core/constants/app_constants.dart';
 import 'package:nutricut/data/local/secure_storage_service.dart';
+import 'package:nutricut/data/remote/gemini_debug_log.dart';
 import 'package:nutricut/data/remote/nutrition_lookup_service.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
 
@@ -75,7 +76,10 @@ abstract class WebNutritionSearchService {
 ///    limit, or parse error returns an empty diagnostic result so the 5th tier
 ///    (`AI_ESTIMATE`) takes over seamlessly with exact reason logged in FIFO trace.
 class GeminiWebNutritionSearchService extends WebNutritionSearchService {
-  static const Set<int> _retryableStatuses = {429, 500, 502, 503, 504};
+  /// Strictly 5xx transient server errors. HTTP 429 (rate limit / quota) MUST
+  /// fail fast on the 1st attempt to avoid burning Free Tier RPM or multiplying
+  /// latency.
+  static const Set<int> _retryableStatuses = {500, 502, 503, 504};
 
   final SecureStorageService _secureStorage;
   final http.Client _client;
@@ -192,10 +196,18 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
       if (response == null ||
           response.statusCode < 200 ||
           response.statusCode >= 300) {
+        final statusCode = response?.statusCode ?? 0;
+        final errorSummary = _extractSafeGoogleErrorSummary(
+          response?.body,
+          knownSecrets: [apiKey.trim()],
+        );
+        final reason = errorSummary != null && errorSummary.isNotEmpty
+            ? 'http_$statusCode:$errorSummary'
+            : 'http_$statusCode';
         return WebNutritionSearchResult(
           candidates: const [],
-          status: 'http_error',
-          reason: 'http_${response?.statusCode ?? 0}',
+          status: statusCode == 429 ? 'rate_limited' : 'http_error',
+          reason: reason,
         );
       }
 
@@ -555,5 +567,78 @@ Se não encontrar uma referência nutricional confiável na pesquisa web, respon
 
   double _toNum(dynamic value, {double fallback = 0.0}) {
     return _toNullableNum(value) ?? fallback;
+  }
+
+  /// Extracts a concise, secret-redacted error summary from Google API JSON
+  /// error payloads (`status`, `quotaMetric`, or truncated `message`) for FIFO
+  /// cascade tracing (e.g. `RESOURCE_EXHAUSTED` or `RESOURCE_EXHAUSTED/generate_content_free_tier_requests`).
+  static String? _extractSafeGoogleErrorSummary(
+    String? rawBody, {
+    Iterable<String> knownSecrets = const [],
+  }) {
+    if (rawBody == null || rawBody.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(rawBody);
+      if (decoded is! Map<String, dynamic>) return null;
+      final error = decoded['error'];
+      if (error is! Map<String, dynamic>) return null;
+
+      final status = (error['status'] as String?)?.trim();
+      String? quotaMetric;
+      final details = error['details'];
+      if (details is List) {
+        for (final entry in details) {
+          if (entry is! Map<String, dynamic>) continue;
+          final violations = entry['violations'];
+          if (violations is List) {
+            for (final v in violations) {
+              if (v is! Map<String, dynamic>) continue;
+              final metric = (v['quotaMetric'] as String?)?.trim() ??
+                  (v['quotaId'] as String?)?.trim();
+              if (metric != null && metric.isNotEmpty) {
+                quotaMetric = metric.split('/').last;
+                break;
+              }
+            }
+          }
+          if (quotaMetric != null) break;
+          final metadata = entry['metadata'];
+          if (metadata is Map<String, dynamic>) {
+            final metric = (metadata['quota_metric'] as String?)?.trim() ??
+                (metadata['quota_limit'] as String?)?.trim();
+            if (metric != null && metric.isNotEmpty) {
+              quotaMetric = metric.split('/').last;
+              break;
+            }
+          }
+        }
+      }
+
+      String? rawSummary;
+      if (status != null && status.isNotEmpty && quotaMetric != null) {
+        rawSummary = '$status/$quotaMetric';
+      } else if (status != null && status.isNotEmpty) {
+        rawSummary = status;
+      } else if (quotaMetric != null) {
+        rawSummary = quotaMetric;
+      } else {
+        final msg = (error['message'] as String?)
+            ?.replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        if (msg != null && msg.isNotEmpty) {
+          rawSummary = msg;
+        }
+      }
+
+      if (rawSummary == null || rawSummary.isEmpty) return null;
+      final sanitized = GeminiDebugLogStore.sanitizeSecretText(
+        rawSummary,
+        knownSecrets: knownSecrets,
+      ).replaceAll(RegExp(r'[\r\n)]+'), ' ').trim();
+      if (sanitized.length <= 64) return sanitized;
+      return '${sanitized.substring(0, 61)}...';
+    } catch (_) {
+      return null;
+    }
   }
 }

@@ -91,6 +91,8 @@ class NutritionQueryResult {
   final List<NutritionLookupCandidate> candidates;
   final List<NutritionLookupCandidate> localCandidates;
   final String cascadeTrace;
+  final String? externalLookupStatus;
+  final String? externalLookupReason;
 
   const NutritionQueryResult({
     required this.query,
@@ -99,6 +101,8 @@ class NutritionQueryResult {
     required this.candidates,
     this.localCandidates = const [],
     this.cascadeTrace = '',
+    this.externalLookupStatus,
+    this.externalLookupReason,
   });
 
   Map<String, dynamic> toToolJson() => {
@@ -106,6 +110,10 @@ class NutritionQueryResult {
         if (isBrandedProduct) 'is_branded_product': true,
         if (brand != null && brand!.isNotEmpty) 'brand': brand,
         'candidates': candidates.map((c) => c.toToolJson()).toList(),
+        if (externalLookupStatus != null && externalLookupStatus!.isNotEmpty)
+          'external_lookup_status': externalLookupStatus,
+        if (externalLookupReason != null && externalLookupReason!.isNotEmpty)
+          'external_lookup_reason': externalLookupReason,
       };
 }
 
@@ -122,6 +130,13 @@ class NutritionBatchLookupResult {
       .map((r) => r.cascadeTrace)
       .where((t) => t.isNotEmpty)
       .toList(growable: false);
+
+  /// True when every query in the batch required external lookup and failed
+  /// due to infrastructure/quota unavailability (circuit open, 503, 429,
+  /// timeout), signaling the Gemini tool loop to stop issuing synonym retries.
+  bool get hasAllExternalsUnavailable =>
+      queryResults.isNotEmpty &&
+      queryResults.every((r) => r.externalLookupStatus == 'unavailable');
 }
 
 /// Unified Local Retrieval + Hardened External Cascade engine backing Gemini's
@@ -134,23 +149,30 @@ class NutritionBatchLookupResult {
 ///   the candidate semantically most faithful to the user's speech/photo.
 ///   When `is_branded_product == true` and no strong brand match exists in
 ///   `CUSTOM`, generic `TACO` matches NEVER short-circuit the external cascade.
-/// - **Stage 2 (`OPEN_FOOD_FACTS` Brasil, timeout <= 3s):** consulted whenever
-///   local retrieval misses OR a branded/packaged product is absent from `CUSTOM`;
-///   every payload passes `OffNutritionValidator` (Atwater + category adherence).
+/// - **Stage 2 (`OPEN_FOOD_FACTS` Search-a-licious, timeout <= 3s):** consulted
+///   whenever local retrieval misses OR a branded/packaged product is absent from
+///   `CUSTOM`; protected by `OffNutritionValidator` and an intra-session circuit
+///   breaker that opens on `503`/`429`/`timeout`.
 /// - **Stage 3 (`WEB_SEARCH`):** isolated Google Search Grounding verified by
-///   `groundingMetadata`, mandatorily escalated whenever Stage 2 misses, times
-///   out, fails HTTP, or is rejected for a branded/unmatched query.
+///   `groundingMetadata`, protected by fail-fast `429` handling and an
+///   intra-session circuit breaker that opens on `429`.
 /// - **Stage 4 (`AI_ESTIMATE`):** last explicit fallback when Stages 1–3 miss.
 class NutritionLookupService {
   static const int maxCustomCandidates = 3;
   static const int maxTacoCandidates = 5;
   static const double strongLocalMatchThreshold = 0.72;
+  static const Duration defaultCircuitBreakerCooldown = Duration(seconds: 60);
 
   final FoodRepository _foodRepo;
   final OpenFoodFactsService _openFoodFacts;
   final WebNutritionSearchService? _webSearch;
   final Duration _openFoodFactsTimeout;
   final Duration _webSearchTimeout;
+  final Duration _circuitBreakerCooldown;
+  final DateTime Function() _nowFn;
+
+  DateTime? _offCircuitOpenUntil;
+  DateTime? _webSearchCircuitOpenUntil;
 
   NutritionLookupService({
     required this._foodRepo,
@@ -158,7 +180,40 @@ class NutritionLookupService {
     this._webSearch,
     this._openFoodFactsTimeout = OpenFoodFactsService.defaultTextSearchTimeout,
     this._webSearchTimeout = const Duration(seconds: 10),
-  });
+    this._circuitBreakerCooldown = defaultCircuitBreakerCooldown,
+    DateTime Function()? nowFn,
+  }) : _nowFn = nowFn ?? DateTime.now;
+
+  bool get isOffCircuitOpen {
+    final until = _offCircuitOpenUntil;
+    if (until == null) return false;
+    if (_nowFn().isBefore(until)) return true;
+    _offCircuitOpenUntil = null;
+    return false;
+  }
+
+  bool get isWebSearchCircuitOpen {
+    final until = _webSearchCircuitOpenUntil;
+    if (until == null) return false;
+    if (_nowFn().isBefore(until)) return true;
+    _webSearchCircuitOpenUntil = null;
+    return false;
+  }
+
+  /// Resets in-memory OFF and WEB_SEARCH circuit breakers (used in tests or
+  /// explicit user recovery).
+  void resetCircuitBreakers() {
+    _offCircuitOpenUntil = null;
+    _webSearchCircuitOpenUntil = null;
+  }
+
+  void _openOffCircuit() {
+    _offCircuitOpenUntil = _nowFn().add(_circuitBreakerCooldown);
+  }
+
+  void _openWebSearchCircuit() {
+    _webSearchCircuitOpenUntil = _nowFn().add(_circuitBreakerCooldown);
+  }
 
   Future<NutritionBatchLookupResult> lookupBatchDetailed(
     List<String> rawQueries, {
@@ -207,20 +262,25 @@ class NutritionLookupService {
       );
     }
 
-    final results = await Future.wait(
-      normalizedRequests.map(
-        (req) => lookupSingle(
+    // Execute sequentially across batch items so local SQLite stays instant
+    // (< 5ms) while any OFF 503/429/timeout or WEB_SEARCH 429 on item #1
+    // immediately opens the circuit breaker and skips redundant external calls
+    // for items #2..N in the same request.
+    final results = <NutritionQueryResult>[];
+    for (final req in normalizedRequests) {
+      results.add(
+        await lookupSingle(
           req.query,
           model: model,
           isBrandedProduct: req.isBrandedProduct,
           brand: req.brand,
         ),
-      ),
-    );
+      );
+    }
 
     final payload = {
       'selection_strategy':
-          'Compare CUSTOM and TACO candidates semantically by match_score and user intent (exact CUSTOM for user items, exact TACO for generic foods). When is_branded_product=true or a commercial brand/packaged product is absent from CUSTOM, prioritize matching OPEN_FOOD_FACTS or WEB_SEARCH candidates over generic TACO fallbacks; never attach source=TACO to a commercial brand name absent from TACO.',
+          'Compare CUSTOM and TACO candidates semantically by match_score and user intent (exact CUSTOM for user items, exact TACO for generic foods). When is_branded_product=true or a commercial brand/packaged product is absent from CUSTOM, prioritize matching OPEN_FOOD_FACTS or WEB_SEARCH candidates over generic TACO fallbacks; never attach source=TACO to a commercial brand name absent from TACO. CRITICAL: If an item has external_lookup_status="unavailable", external nutrition providers are temporarily unavailable or rate-limited — DO NOT call lookup_nutrition_data again with synonyms or reformulations for that item; immediately produce the final JSON using source="AI_ESTIMATE".',
       'results': results.map((r) => r.toToolJson()).toList(),
     };
 
@@ -368,91 +428,123 @@ class NutritionLookupService {
     final shouldRunExternalCascade = !hasStrongCustomMatch &&
         (needsExternalBrandLookup || !hasStrongTacoMatch);
 
-    // Stage 2: Open Food Facts Brasil (<= 3s timeout + Atwater + category filter)
+    // Track infrastructure/quota failure reasons for explicit LLM anti-retry-storm signaling
+    String? offInfraFailure;
+    String? webInfraFailure;
+
+    // Stage 2: Open Food Facts Search-a-licious (<= 3s timeout + circuit breaker)
     final offCandidates = <NutritionLookupCandidate>[];
     final externalShouldOutrankLocal =
         needsExternalBrandLookup || (!hasStrongCustomMatch && !hasStrongTacoMatch);
     if (shouldRunExternalCascade) {
-      final offResult = await _openFoodFacts.searchProductsBrazilDetailed(
-        effectiveQuery,
-        brand: cleanBrand,
-        pageSize: 3,
-        timeout: _openFoodFactsTimeout,
-      );
-      for (final item in offResult.items.take(3)) {
-        offCandidates.add(
-          _toCandidate(
-            item,
-            NutritionDataSource.openFoodFacts,
-            matchScore: externalShouldOutrankLocal ? 0.85 : 0.75,
-          ),
-        );
-      }
-
-      if (offCandidates.isNotEmpty) {
-        traceSteps.add('off_ok(n=${offCandidates.length})');
-      } else if (offResult.status == 'rejected') {
-        traceSteps.add(
-          'off_rejected(${offResult.rejectionReason ?? 'rejected'})',
-        );
-      } else if (offResult.status == 'timeout') {
-        traceSteps.add('off_timeout');
-      } else if (offResult.status == 'http_error') {
-        traceSteps.add(
-          'off_http_error(${offResult.rejectionReason ?? 'http'})',
-        );
-      } else if (offResult.status == 'network_error') {
-        traceSteps.add('off_network_error');
+      if (isOffCircuitOpen) {
+        traceSteps.add('off_circuit_open');
+        offInfraFailure = 'off=circuit_open';
       } else {
-        traceSteps.add('off_empty');
+        final offResult = await _openFoodFacts.searchProductsBrazilDetailed(
+          effectiveQuery,
+          brand: cleanBrand,
+          pageSize: 3,
+          timeout: _openFoodFactsTimeout,
+        );
+        for (final item in offResult.items.take(3)) {
+          offCandidates.add(
+            _toCandidate(
+              item,
+              NutritionDataSource.openFoodFacts,
+              matchScore: externalShouldOutrankLocal ? 0.85 : 0.75,
+            ),
+          );
+        }
+
+        if (offCandidates.isNotEmpty) {
+          traceSteps.add('off_ok(n=${offCandidates.length})');
+        } else if (offResult.status == 'rejected') {
+          traceSteps.add(
+            'off_rejected(${offResult.rejectionReason ?? 'rejected'})',
+          );
+        } else if (offResult.status == 'timeout') {
+          _openOffCircuit();
+          traceSteps.add('off_timeout');
+          offInfraFailure = 'off=timeout';
+        } else if (offResult.status == 'http_error') {
+          final reason = offResult.rejectionReason ?? 'http';
+          if (reason == 'http_503' || reason == 'http_429') {
+            _openOffCircuit();
+          }
+          traceSteps.add('off_http_error($reason)');
+          offInfraFailure = 'off=$reason';
+        } else if (offResult.status == 'network_error') {
+          traceSteps.add('off_network_error');
+          offInfraFailure = 'off=network_error';
+        } else {
+          traceSteps.add('off_empty');
+        }
       }
     }
 
     // Stage 3: Mandatory escalation to Verified Web Search Grounding when
     // Stages 1 & 2 failed to deliver a reliable match OR when a branded/packaged
-    // product absent from CUSTOM failed OFF (empty, timeout, HTTP, Atwater, or category mismatch).
+    // product absent from CUSTOM failed OFF.
     final webCandidates = <NutritionLookupCandidate>[];
     final webSearch = _webSearch;
     if (shouldRunExternalCascade && offCandidates.isEmpty) {
       if (webSearch != null) {
-        final webResult = await webSearch.searchNutritionDetailed(
-          effectiveQuery,
-          model: model,
-          timeout: _webSearchTimeout,
-        );
-        for (final hit in webResult.candidates.take(2)) {
-          webCandidates.add(
-            NutritionLookupCandidate(
-              id: hit.id,
-              name: hit.name,
-              brand: hit.brand,
-              barcode: hit.barcode,
-              source: hit.source,
-              matchScore: externalShouldOutrankLocal
-                  ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
-                  : hit.matchScore,
-              kcalPer100g: hit.kcalPer100g,
-              proteinPer100g: hit.proteinPer100g,
-              carbsPer100g: hit.carbsPer100g,
-              fatPer100g: hit.fatPer100g,
-              fiberPer100g: hit.fiberPer100g,
-              defaultServingG: hit.defaultServingG,
-              defaultServingLabel: hit.defaultServingLabel,
-            ),
-          );
-        }
-        if (webCandidates.isNotEmpty) {
-          final src = webResult.primarySource ?? webCandidates.first.brand ?? 'web';
-          traceSteps.add('web_search_ok($src)');
-        } else {
-          traceSteps.add(
-            'web_search_miss(${webResult.reason ?? webResult.status})',
-          );
+        if (isWebSearchCircuitOpen) {
+          traceSteps.add('web_search_circuit_open');
           traceSteps.add('ai_estimate');
+          webInfraFailure = 'web_search=circuit_open';
+        } else {
+          final webResult = await webSearch.searchNutritionDetailed(
+            effectiveQuery,
+            model: model,
+            timeout: _webSearchTimeout,
+          );
+          for (final hit in webResult.candidates.take(2)) {
+            webCandidates.add(
+              NutritionLookupCandidate(
+                id: hit.id,
+                name: hit.name,
+                brand: hit.brand,
+                barcode: hit.barcode,
+                source: hit.source,
+                matchScore: externalShouldOutrankLocal
+                    ? (hit.matchScore < 0.82 ? 0.82 : hit.matchScore)
+                    : hit.matchScore,
+                kcalPer100g: hit.kcalPer100g,
+                proteinPer100g: hit.proteinPer100g,
+                carbsPer100g: hit.carbsPer100g,
+                fatPer100g: hit.fatPer100g,
+                fiberPer100g: hit.fiberPer100g,
+                defaultServingG: hit.defaultServingG,
+                defaultServingLabel: hit.defaultServingLabel,
+              ),
+            );
+          }
+          if (webCandidates.isNotEmpty) {
+            final src =
+                webResult.primarySource ?? webCandidates.first.brand ?? 'web';
+            traceSteps.add('web_search_ok($src)');
+          } else {
+            final reason = webResult.reason ?? webResult.status;
+            final isRateLimited = webResult.status == 'rate_limited' ||
+                reason.startsWith('http_429');
+            if (isRateLimited) {
+              _openWebSearchCircuit();
+              webInfraFailure = 'web_search=$reason';
+            } else if (webResult.status == 'http_error' ||
+                webResult.status == 'timeout' ||
+                webResult.status == 'network_error') {
+              webInfraFailure = 'web_search=$reason';
+            }
+            traceSteps.add('web_search_miss($reason)');
+            traceSteps.add('ai_estimate');
+          }
         }
       } else {
         traceSteps.add('web_search_unavailable');
         traceSteps.add('ai_estimate');
+        webInfraFailure = 'web_search=unavailable';
       }
     }
 
@@ -472,6 +564,22 @@ class NutritionLookupService {
             ...webCandidates,
           ];
 
+    // Signal explicit infrastructure unavailability when external cascade was
+    // needed, produced 0 external hits, and failed due to infra/quota errors
+    // (503, 429, timeout, circuit_open) so Gemini stops synonym retry storms.
+    String? externalLookupStatus;
+    String? externalLookupReason;
+    if (shouldRunExternalCascade &&
+        offCandidates.isEmpty &&
+        webCandidates.isEmpty &&
+        (offInfraFailure != null || webInfraFailure != null)) {
+      externalLookupStatus = 'unavailable';
+      externalLookupReason = [
+        ?offInfraFailure,
+        ?webInfraFailure,
+      ].join(', ');
+    }
+
     final brandLabel = explicitBrandFlag
         ? (hasExplicitBrandText ? ' [branded:$cleanBrand]' : ' [branded]')
         : '';
@@ -484,6 +592,8 @@ class NutritionLookupService {
       localCandidates: localCandidates,
       candidates: combinedCandidates,
       cascadeTrace: cascadeTrace,
+      externalLookupStatus: externalLookupStatus,
+      externalLookupReason: externalLookupReason,
     );
   }
 

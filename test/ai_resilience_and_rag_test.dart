@@ -920,7 +920,9 @@ void main() {
         var webCalls = 0;
 
         final offClient = MockClient((request) async {
-          final term = (request.url.queryParameters['search_terms'] ?? '')
+          final term = (request.url.queryParameters['q'] ??
+                  request.url.queryParameters['search_terms'] ??
+                  '')
               .toLowerCase();
 
           if (term.contains('semkcal')) {
@@ -1069,6 +1071,9 @@ void main() {
           );
         }
         expect(webCalls, 4);
+
+        // Reset circuit breaker opened by the intentional timeout test above
+        lookup.resetCircuitBreakers();
 
         // 2. Coherent OFF payload MUST be accepted with OPEN_FOOD_FACTS and ZERO extra web calls
         final okRes = await lookup.lookupBatchDetailed(['yoprovalido danone']);
@@ -1665,6 +1670,7 @@ void main() {
           // Run all 3 OFF failure modes (timeout, HTTP 503, category rejection)
           // for "iogurte natural" (which HAS a strong generic TACO match!).
           for (var i = 0; i < 3; i++) {
+            lookup.resetCircuitBreakers();
             final res = await lookup.lookupSingle(
               'iogurte natural (industrializado)',
               isBrandedProduct: true,
@@ -2012,6 +2018,442 @@ void main() {
           expect(allLoggedText, isNot(contains(_FakeSecureStorage.testGeminiKey)));
           expect(allLoggedText, isNot(contains(_FakeSecureStorage.testGithubPat)));
           expect(allLoggedText, isNot(contains(rawThoughtSig)));
+        },
+      );
+    },
+  );
+
+  group(
+    'Patch Final v1.1.0 — Search-a-licious, 429 Fail-Fast, Circuit Breaker & Anti-Retry-Storm',
+    () {
+      test(
+        'Search-a-licious parses hits with List brands, prioritizes Brazil, sanitizes Lucene syntax, and never fires buildReducedSubquery on HTTP 503',
+        () async {
+          final capturedUris = <Uri>[];
+          String? capturedUserAgent;
+
+          final okClient = MockClient((request) async {
+            capturedUris.add(request.url);
+            capturedUserAgent = request.headers['User-Agent'];
+            return http.Response(
+              jsonEncode({
+                'hits': [
+                  {
+                    'code': '3017620422003',
+                    'product_name': 'Chocolate Cremoso Global MarcaG',
+                    'brands': ['MarcaG'],
+                    'categories_tags': ['en:chocolates'],
+                    'countries_tags': ['en:france'],
+                    'nutriments': {
+                      'energy-kcal_100g': 539.0,
+                      'proteins_100g': 6.3,
+                      'carbohydrates_100g': 57.5,
+                      'fat_100g': 30.9,
+                    },
+                  },
+                  {
+                    'code': '7891000999888',
+                    'product_name_pt': 'Chocolate Cremoso Brasil MarcaG',
+                    'brands': ['MarcaG Brasil'],
+                    'categories_tags': ['en:chocolates'],
+                    'countries_tags': ['en:brazil'],
+                    'nutriments': {
+                      'energy-kcal_100g': 530.0,
+                      'proteins_100g': 6.0,
+                      'carbohydrates_100g': 56.0,
+                      'fat_100g': 30.0,
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final offService = OpenFoodFactsService(client: okClient);
+          final res = await offService.searchProductsBrazilDetailed(
+            'chocolate: "cremoso" (MarcaG) + [zero] / ? *',
+            brand: 'MarcaG',
+          );
+
+          expect(res.status, 'ok');
+          expect(res.items.length, 2);
+          // Brazil product prioritized first without discarding global hit
+          expect(res.items.first.name, 'Chocolate Cremoso Brasil MarcaG');
+          expect(res.items.first.brand, 'MarcaG Brasil');
+          expect(res.items.last.name, 'Chocolate Cremoso Global MarcaG');
+
+          expect(capturedUris.length, 1);
+          expect(capturedUris.first.host, 'search.openfoodfacts.org');
+          expect(capturedUris.first.path, '/search');
+          final sentQ = capturedUris.first.queryParameters['q'] ?? '';
+          expect(sentQ, isNot(contains(':')));
+          expect(sentQ, isNot(contains('"')));
+          expect(sentQ, isNot(contains('(')));
+          expect(sentQ, isNot(contains(')')));
+          expect(sentQ, isNot(contains('+')));
+          expect(sentQ, isNot(contains('/')));
+          expect(sentQ, isNot(contains('*')));
+          expect(sentQ, isNot(contains('?')));
+          expect(sentQ, 'chocolate cremoso MarcaG zero');
+          expect(capturedUserAgent, contains('NutriCut/1.1.0'));
+
+          // HTTP 503 MUST NOT trigger buildReducedSubquery
+          final sentQueriesOn503 = <String>[];
+          final client503 = MockClient((request) async {
+            final q = request.url.queryParameters['q'] ??
+                request.url.queryParameters['search_terms'] ??
+                '';
+            sentQueriesOn503.add(q);
+            return http.Response('Service Unavailable', 503);
+          });
+          final off503 = OpenFoodFactsService(client: client503);
+          final res503 = await off503.searchProductsBrazilDetailed(
+            'biscoito recheado chocolate marcazeta',
+            brand: 'MarcaZeta',
+          );
+          expect(res503.status, 'http_error');
+          expect(res503.rejectionReason, 'http_503');
+          // Neither call should be the reduced 2-token subquery "biscoito marcazeta"
+          expect(
+            sentQueriesOn503,
+            everyElement('biscoito recheado chocolate marcazeta'),
+          );
+        },
+      );
+
+      test(
+        'GeminiWebNutritionSearchService fails fast on HTTP 429 (1 attempt, 0 retries) with safe diagnostic summary, while retrying once on HTTP 503',
+        () async {
+          var calls429 = 0;
+          var delays429 = 0;
+          final mock429 = MockClient((_) async {
+            calls429++;
+            return http.Response(
+              jsonEncode({
+                'error': {
+                  'code': 429,
+                  'status': 'RESOURCE_EXHAUSTED',
+                  'message':
+                      'Quota exceeded for key ${_FakeSecureStorage.testGeminiKey}',
+                  'details': [
+                    {
+                      'violations': [
+                        {
+                          'quotaMetric':
+                              'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              429,
+            );
+          });
+
+          final web429 = GeminiWebNutritionSearchService(
+            secureStorage: _FakeSecureStorage(),
+            client: mock429,
+            delayFn: (_) async => delays429++,
+          );
+          final res429 = await web429.searchNutritionDetailed(
+            'biscoito especial marcax',
+          );
+
+          expect(calls429, 1);
+          expect(delays429, 0);
+          expect(res429.status, 'rate_limited');
+          expect(res429.reason, startsWith('http_429:RESOURCE_EXHAUSTED'));
+          expect(res429.reason, isNot(contains(_FakeSecureStorage.testGeminiKey)));
+
+          // HTTP 503 still retries once and succeeds on attempt #2
+          var calls503 = 0;
+          var delays503 = 0;
+          final mock503 = MockClient((_) async {
+            calls503++;
+            if (calls503 == 1) {
+              return http.Response('{"error":{"status":"UNAVAILABLE"}}', 503);
+            }
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text':
+                              '```json\n{"found": true, "name": "Biscoito MarcaX", "source_reference": "marcax.com.br", "kcal_per_100g": 450, "protein_per_100g": 6, "carbs_per_100g": 68, "fat_per_100g": 17}\n```',
+                        },
+                      ],
+                    },
+                    'groundingMetadata': {
+                      'groundingChunks': [
+                        {
+                          'web': {'title': 'marcax.com.br'},
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final web503 = GeminiWebNutritionSearchService(
+            secureStorage: _FakeSecureStorage(),
+            client: mock503,
+            delayFn: (_) async => delays503++,
+          );
+          final res503 = await web503.searchNutritionDetailed(
+            'biscoito especial marcax',
+          );
+
+          expect(calls503, 2);
+          expect(delays503, 1);
+          expect(res503.status, 'ok');
+          expect(res503.candidates.single.source, NutritionDataSource.webSearch);
+        },
+      );
+
+      test(
+        'Circuit breaker across 3 queries: OFF 503 and WEB_SEARCH 429 on query #1 short-circuits queries #2 and #3 with 0 extra external calls',
+        () async {
+          final appDb = await createInMemoryDb();
+          addTearDown(appDb.close);
+          final foodRepo = FoodRepositoryImpl(appDb);
+
+          final offQueriesHit = <String>[];
+          final offClient = MockClient((request) async {
+            final q = request.url.queryParameters['q'] ??
+                request.url.queryParameters['search_terms'] ??
+                '';
+            offQueriesHit.add(q);
+            return http.Response('Service Unavailable', 503);
+          });
+
+          var webCalls = 0;
+          final webClient = MockClient((_) async {
+            webCalls++;
+            return http.Response(
+              jsonEncode({
+                'error': {
+                  'code': 429,
+                  'status': 'RESOURCE_EXHAUSTED',
+                },
+              }),
+              429,
+            );
+          });
+
+          final lookup = NutritionLookupService(
+            foodRepo: foodRepo,
+            openFoodFacts: OpenFoodFactsService(client: offClient),
+            webSearch: GeminiWebNutritionSearchService(
+              secureStorage: _FakeSecureStorage(),
+              client: webClient,
+              delayFn: (_) async {},
+            ),
+          );
+
+          final batch = await lookup.lookupBatchDetailed(
+            const [
+              'snack exclusivo alfa',
+              'bolacha especial beta',
+              'bebida proteica gama',
+            ],
+            isBrandedProduct: true,
+          );
+
+          // Query 1 hit OFF & WEB_SEARCH; Queries 2 & 3 made ZERO external calls!
+          expect(
+            offQueriesHit,
+            everyElement('snack exclusivo alfa'),
+          );
+          expect(webCalls, 1);
+          expect(lookup.isOffCircuitOpen, isTrue);
+          expect(lookup.isWebSearchCircuitOpen, isTrue);
+          expect(batch.hasAllExternalsUnavailable, isTrue);
+
+          expect(batch.queryResults.length, 3);
+          expect(
+            batch.queryResults[0].cascadeTrace,
+            allOf(
+              contains('off_http_error(http_503)'),
+              contains('web_search_miss(http_429:RESOURCE_EXHAUSTED)'),
+            ),
+          );
+          expect(
+            batch.queryResults[1].cascadeTrace,
+            allOf(
+              contains('off_circuit_open'),
+              contains('web_search_circuit_open'),
+            ),
+          );
+          expect(
+            batch.queryResults[2].cascadeTrace,
+            allOf(
+              contains('off_circuit_open'),
+              contains('web_search_circuit_open'),
+            ),
+          );
+          for (final qr in batch.queryResults) {
+            expect(qr.externalLookupStatus, 'unavailable');
+            expect(qr.externalLookupReason, isNotNull);
+          }
+
+          lookup.resetCircuitBreakers();
+          expect(lookup.isOffCircuitOpen, isFalse);
+          expect(lookup.isWebSearchCircuitOpen, isFalse);
+        },
+      );
+
+      test(
+        'Anti-Retry-Storm in GeminiService: OFF 503 + WEB_SEARCH 429 sends external_lookup_status=unavailable, disables further tools on Turn 2, and finishes in 1 tool turn',
+        () async {
+          final appDb = await createInMemoryDb();
+          addTearDown(appDb.close);
+          final foodRepo = FoodRepositoryImpl(appDb);
+          final debugStore = GeminiDebugLogStore();
+
+          final offClient = MockClient(
+            (_) async => http.Response('Service Unavailable', 503),
+          );
+          final webClient = MockClient(
+            (_) async => http.Response(
+              jsonEncode({
+                'error': {
+                  'code': 429,
+                  'status': 'RESOURCE_EXHAUSTED',
+                },
+              }),
+              429,
+            ),
+          );
+
+          final lookup = NutritionLookupService(
+            foodRepo: foodRepo,
+            openFoodFacts: OpenFoodFactsService(client: offClient),
+            webSearch: GeminiWebNutritionSearchService(
+              secureStorage: _FakeSecureStorage(),
+              client: webClient,
+              delayFn: (_) async {},
+            ),
+          );
+
+          var geminiCalls = 0;
+          Map<String, dynamic>? capturedFnResponse;
+          bool? turn2HadToolsField;
+
+          final geminiMock = MockClient((request) async {
+            geminiCalls++;
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            if (geminiCalls == 1) {
+              return http.Response(
+                jsonEncode({
+                  'candidates': [
+                    {
+                      'content': {
+                        'role': 'model',
+                        'parts': [
+                          {
+                            'functionCall': {
+                              'id': 'fc_unavailable_1',
+                              'name': 'lookup_nutrition_data',
+                              'args': {
+                                'queries': ['doce industrializado marcaomega'],
+                                'is_branded_product': true,
+                                'brand': 'MarcaOmega',
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+
+            // Turn 2: inspect functionResponse & confirm tools are omitted by hard guard
+            turn2HadToolsField = body.containsKey('tools');
+            final contents = body['contents'] as List<dynamic>;
+            final lastUserTurn = contents.last as Map<String, dynamic>;
+            final lastParts = lastUserTurn['parts'] as List<dynamic>;
+            capturedFnResponse = (lastParts.first as Map<String, dynamic>)[
+                'functionResponse'] as Map<String, dynamic>;
+
+            return http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'role': 'model',
+                      'parts': [
+                        {
+                          'text': jsonEncode({
+                            'verbatim_transcript':
+                                '30g de doce industrializado MarcaOmega',
+                            'is_food_related': true,
+                            'suggested_meal_type': 'snack',
+                            'items': [
+                              {
+                                'name': 'Doce Industrializado MarcaOmega',
+                                'lookup_query': 'doce industrializado marcaomega',
+                                'estimated_grams': 30,
+                                'source': 'AI_ESTIMATE',
+                                'kcal_per_100g': 380.0,
+                                'protein_per_100g': 5.0,
+                                'carbs_per_100g': 65.0,
+                                'fat_per_100g': 11.0,
+                                'fiber_per_100g': 1.0,
+                              },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            );
+          });
+
+          final service = GeminiService(
+            secureStorage: _FakeSecureStorage(),
+            nutritionLookup: lookup,
+            client: geminiMock,
+            debugLogStore: debugStore,
+            delayFn: (_) async {},
+          );
+
+          final parsed = await service.parseTextMealFallback(
+            description: '30g de doce industrializado MarcaOmega',
+            model: 'gemini-3.5-flash-lite',
+          );
+
+          // Finished in exactly 2 HTTP calls (1 tool turn + 1 final JSON turn)
+          expect(geminiCalls, 2);
+          expect(turn2HadToolsField, isFalse);
+          expect(capturedFnResponse, isNotNull);
+
+          final respPayload =
+              capturedFnResponse!['response'] as Map<String, dynamic>;
+          final resultsList = respPayload['results'] as List<dynamic>;
+          final firstRes = resultsList.first as Map<String, dynamic>;
+          expect(firstRes['external_lookup_status'], 'unavailable');
+          expect(
+            firstRes['external_lookup_reason'],
+            allOf(contains('off=http_503'), contains('web_search=http_429')),
+          );
+
+          expect(parsed.items.length, 1);
+          expect(parsed.items.single.nutritionSource, NutritionDataSource.aiEstimate);
+          expect(debugStore.entries.first.toolTraces.length, 1);
         },
       );
     },
