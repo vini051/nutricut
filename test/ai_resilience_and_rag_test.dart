@@ -2096,7 +2096,7 @@ void main() {
           expect(sentQ, isNot(contains('*')));
           expect(sentQ, isNot(contains('?')));
           expect(sentQ, 'chocolate cremoso MarcaG zero');
-          expect(capturedUserAgent, contains('NutriCut/1.1.0'));
+          expect(capturedUserAgent, contains('NutriCut/1.3.0'));
 
           // HTTP 503 MUST NOT trigger buildReducedSubquery
           final sentQueriesOn503 = <String>[];

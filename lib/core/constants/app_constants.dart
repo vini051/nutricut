@@ -27,7 +27,7 @@ class AppConstants {
   static const String openFoodFactsSearchHost = 'search.openfoodfacts.org';
   static const String openFoodFactsBrHost = 'br.openfoodfacts.org';
   static const String userAgent =
-      'NutriCut/1.1.0 (Android; offline-first nutrition tracker)';
+      'NutriCut/1.3.0 (Android; offline-first nutrition tracker)';
 
   // GitHub Sync defaults
   static const String githubApiBaseUrl = 'https://api.github.com';
