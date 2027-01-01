@@ -7,15 +7,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val isCi = System.getenv("CI") == "true"
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 val hasKeystoreProperties = keystorePropertiesFile.exists()
 if (hasKeystoreProperties) {
     FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
-} else if (System.getenv("CI") == "true") {
-    throw GradleException(
-        "key.properties não encontrado em ${keystorePropertiesFile.absolutePath}"
-    )
 }
 
 android {
@@ -35,6 +32,21 @@ android {
         // Dynamic versionCode / versionName injected by Flutter (--build-number / --build-name / pubspec.yaml)
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    flavorDimensions += "env"
+
+    productFlavors {
+        create("prod") {
+            dimension = "env"
+            manifestPlaceholders["appName"] = "NutriCut"
+        }
+        create("dev") {
+            dimension = "env"
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            manifestPlaceholders["appName"] = "NutriCut DEV"
+        }
     }
 
     signingConfigs {
@@ -69,7 +81,8 @@ android {
             signingConfig = if (hasKeystoreProperties) {
                 signingConfigs.getByName("release")
             } else {
-                // Local developer fallback only; CI throws above if key.properties is absent
+                // Safe fallback for local builds and CI dev flavor when prod keystore is absent;
+                // CI prod release is strictly guarded in taskGraph.whenReady below.
                 signingConfigs.getByName("debug")
             }
         }
@@ -78,6 +91,18 @@ android {
     lint {
         checkReleaseBuilds = false
         abortOnError = false
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val buildingProdRelease = allTasks.any { task ->
+        val name = task.name.lowercase()
+        name.contains("prod") && name.contains("release")
+    }
+    if (isCi && buildingProdRelease && !hasKeystoreProperties) {
+        throw GradleException(
+            "key.properties não encontrado em ${keystorePropertiesFile.absolutePath} para build prod release no CI."
+        )
     }
 }
 

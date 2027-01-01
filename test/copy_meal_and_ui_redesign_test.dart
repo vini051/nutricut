@@ -770,7 +770,7 @@ void main() {
           proteinPer100g: 15,
           carbsPer100g: 20,
           fatPer100g: 6,
-          nutritionSource: NutritionDataSource.aiEstimate,
+          nutritionSource: NutritionDataSource.openFoodFacts,
           canSaveAsCustomFood: true,
         );
         const item2 = DraftMealItem(
@@ -884,6 +884,99 @@ void main() {
           ),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'ReviewItemsSheet action row renders Adicionar and Criar Receita cleanly on 360x800 without overflow or ellipsis',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        const item1 = DraftMealItem(
+          tempId: 'c360_1',
+          name: 'Alimento Base 1',
+          grams: 120,
+          kcalPer100g: 150,
+          proteinPer100g: 20,
+          carbsPer100g: 5,
+          fatPer100g: 4,
+          nutritionSource: NutritionDataSource.taco,
+        );
+        const item2 = DraftMealItem(
+          tempId: 'c360_2',
+          name: 'Alimento Base 2',
+          grams: 80,
+          kcalPer100g: 210,
+          proteinPer100g: 8,
+          carbsPer100g: 30,
+          fatPer100g: 6,
+          nutritionSource: NutritionDataSource.custom,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.darkTheme(),
+            home: const Scaffold(
+              body: ReviewItemsSheet(
+                key: ValueKey('compact_360_two_items'),
+                initialItems: [item1, item2],
+                initialMealType: MealType.lunch,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final scrollRow = find.byKey(const Key('review_scrollable_actions_row'));
+        final listScrollable = find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        await tester.scrollUntilVisible(
+          scrollRow,
+          200,
+          scrollable: listScrollable,
+        );
+        await tester.pumpAndSettle();
+
+        // Zero RenderFlex overflow exceptions during layout/paint
+        expect(tester.takeException(), isNull);
+
+        final addBtnFinder = find.byKey(const Key('review_add_from_base_button'));
+        final recipeBtnFinder = find.byKey(
+          const Key('review_group_as_recipe_button'),
+        );
+        expect(addBtnFinder, findsOneWidget);
+        expect(recipeBtnFinder, findsOneWidget);
+
+        // Full labels present on single line without ellipsis
+        final addTextFinder = find.descendant(
+          of: addBtnFinder,
+          matching: find.text('Adicionar'),
+        );
+        final recipeTextFinder = find.descendant(
+          of: recipeBtnFinder,
+          matching: find.text('Criar Receita'),
+        );
+        expect(addTextFinder, findsOneWidget);
+        expect(recipeTextFinder, findsOneWidget);
+
+        final addTextWidget = tester.widget<Text>(addTextFinder);
+        final recipeTextWidget = tester.widget<Text>(recipeTextFinder);
+        expect(addTextWidget.maxLines, 1);
+        expect(addTextWidget.overflow, isNot(TextOverflow.ellipsis));
+        expect(recipeTextWidget.maxLines, 1);
+        expect(recipeTextWidget.overflow, isNot(TextOverflow.ellipsis));
+
+        // Both buttons fit strictly inside the 360dp viewport without overlap
+        final addRect = tester.getRect(addBtnFinder);
+        final recipeRect = tester.getRect(recipeBtnFinder);
+        expect(addRect.left, greaterThanOrEqualTo(0));
+        expect(recipeRect.right, lessThanOrEqualTo(360));
+        expect(addRect.right, lessThan(recipeRect.left));
       },
     );
   });

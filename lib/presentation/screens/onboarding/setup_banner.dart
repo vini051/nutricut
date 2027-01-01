@@ -72,7 +72,10 @@ class SetupOnboardingBanner extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 10),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     FilledButton.tonal(
                       style: FilledButton.styleFrom(
@@ -85,7 +88,6 @@ class SetupOnboardingBanner extends StatelessWidget {
                       onPressed: onOpenSettings,
                       child: const Text('Configurar agora'),
                     ),
-                    const SizedBox(width: 8),
                     TextButton(
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,

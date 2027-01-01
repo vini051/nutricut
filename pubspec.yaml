@@ -1,7 +1,7 @@
 name: nutricut
 description: "NutriCut — Rastreamento nutricional Local-First de alta eficiência para dietas cutting com IA multimodal (Gemini) e sincronização descentralizada via GitHub."
 publish_to: 'none'
-version: 1.2.0+1
+version: 1.3.0+1
 
 environment:
   sdk: ^3.14.0

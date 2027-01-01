@@ -168,12 +168,23 @@ class FoodRepositoryImpl implements FoodRepository {
     final candidateFetchLimit = math.max(limit * 5, 140);
     final candidatesById = <String, FoodItem>{};
 
-    // Pass 1: Strict AND across primary food tokens (highest precision).
+    // Pass 1: Strict AND across primary food tokens (highest precision,
+    // expanding pt-BR irregular plural variants so stored plurals match singulars).
     final andClauses = <String>['deleted_at IS NULL$filterSql'];
     final andArgs = <Object?>[];
     for (final token in sqlTokens) {
-      andClauses.add('normalized_search LIKE ?');
-      andArgs.add('%$token%');
+      final variants = TextNormalizer.sqlSearchVariants(token);
+      if (variants.length == 1) {
+        andClauses.add('normalized_search LIKE ?');
+        andArgs.add('%${variants.first}%');
+      } else {
+        andClauses.add(
+          '(${variants.map((_) => 'normalized_search LIKE ?').join(' OR ')})',
+        );
+        for (final v in variants) {
+          andArgs.add('%$v%');
+        }
+      }
     }
 
     final andRows = await db.query(
@@ -198,10 +209,26 @@ class FoodRepositoryImpl implements FoodRepository {
       final scoreArgs = <Object?>[];
 
       for (final token in sqlTokens) {
-        orClauses.add('normalized_search LIKE ?');
-        orArgs.add('%$token%');
-        scoreExprParts.add('CASE WHEN normalized_search LIKE ? THEN 1 ELSE 0 END');
-        scoreArgs.add('%$token%');
+        final variants = TextNormalizer.sqlSearchVariants(token);
+        if (variants.length == 1) {
+          orClauses.add('normalized_search LIKE ?');
+          orArgs.add('%${variants.first}%');
+          scoreExprParts.add(
+            'CASE WHEN normalized_search LIKE ? THEN 1 ELSE 0 END',
+          );
+          scoreArgs.add('%${variants.first}%');
+        } else {
+          final variantPred =
+              variants.map((_) => 'normalized_search LIKE ?').join(' OR ');
+          orClauses.add('($variantPred)');
+          for (final v in variants) {
+            orArgs.add('%$v%');
+          }
+          scoreExprParts.add('CASE WHEN ($variantPred) THEN 1 ELSE 0 END');
+          for (final v in variants) {
+            scoreArgs.add('%$v%');
+          }
+        }
       }
 
       final orRows = await db.rawQuery(
@@ -257,14 +284,25 @@ class FoodRepositoryImpl implements FoodRepository {
         ? nameNorm
         : '$nameNorm $brandNorm';
 
-    final nameWords = TextNormalizer.tokenizeStemmedWords(nameNorm);
-    final brandWords = TextNormalizer.tokenizeStemmedWords(brandNorm);
-    final aliasWords = TextNormalizer.tokenizeStemmedWords(aliasNorm);
+    final nameWords = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      item.name,
+    );
+    final brandWords = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      item.brand ?? '',
+    );
+    final aliasWords = TextNormalizer.tokenizeStemmedWordsWithCollapsed(
+      item.aliases ?? '',
+    );
     final firstWord = nameNorm.isEmpty ? '' : nameNorm.split(' ').first;
     final firstWordStem = TextNormalizer.stemToken(firstWord);
 
     final fullNorm = item.normalizedSearchIndex;
-    final fullWords = TextNormalizer.tokenizeStemmedWords(fullNorm);
+    final fullWords = <String>{
+      ...TextNormalizer.tokenizeStemmedWords(fullNorm),
+      ...nameWords,
+      ...brandWords,
+      ...aliasWords,
+    };
 
     var score = 0;
     var phraseSignal = 0.0;
@@ -314,6 +352,7 @@ class FoodRepositoryImpl implements FoodRepository {
         }
       } else if (inBrand) {
         primaryMatched++;
+        namePrimaryMatched++;
         score += 46;
       } else if (aliasWords.contains(token)) {
         primaryMatched++;
@@ -439,7 +478,13 @@ class FoodRepositoryImpl implements FoodRepository {
     if (primary.isNotEmpty) {
       final namePrecision = namePrimaryMatched / primary.length;
       final brandBoost = brandMatched > 0 ? 0.14 : 0.0;
-      final excessNormPenalty = math.min(excessFoodNouns * 0.06, 0.24);
+      final isFullMultiTokenNameMatch =
+          primary.length >= 2 &&
+          coverage == 1.0 &&
+          namePrimaryMatched == primary.length;
+      final excessNormPenalty = isFullMultiTokenNameMatch
+          ? math.min(excessFoodNouns * 0.04, 0.08)
+          : math.min(excessFoodNouns * 0.06, 0.24);
       final effectivePhrase = phraseSignal > 0
           ? phraseSignal
           : (namePrecision * 0.20);
@@ -501,6 +546,38 @@ class FoodRepositoryImpl implements FoodRepository {
     return rows.map(FoodItem.fromDbMap).toList();
   }
 
+  /// Checks whether two custom foods represent the same catalog item via
+  /// normalized name (with compatible brand) or normalized displayName.
+  static bool isSameNormalizedCustomFood({
+    required String existingName,
+    String? existingBrand,
+    required String candidateName,
+    String? candidateBrand,
+  }) {
+    final normExistingName = TextNormalizer.normalize(existingName);
+    final normCandidateName = TextNormalizer.normalize(candidateName);
+    if (normExistingName.isEmpty || normCandidateName.isEmpty) return false;
+
+    final normExistingBrand = TextNormalizer.normalize(existingBrand ?? '');
+    final normCandidateBrand = TextNormalizer.normalize(candidateBrand ?? '');
+
+    if (normExistingName == normCandidateName) {
+      if (normExistingBrand.isEmpty ||
+          normCandidateBrand.isEmpty ||
+          normExistingBrand == normCandidateBrand) {
+        return true;
+      }
+    }
+
+    final normExistingDisplay = normExistingBrand.isEmpty
+        ? normExistingName
+        : '$normExistingName $normExistingBrand';
+    final normCandidateDisplay = normCandidateBrand.isEmpty
+        ? normCandidateName
+        : '$normCandidateName $normCandidateBrand';
+    return normExistingDisplay == normCandidateDisplay;
+  }
+
   @override
   Future<void> saveFood(FoodItem item) async {
     final db = await _appDb.database;
@@ -511,21 +588,72 @@ class FoodRepositoryImpl implements FoodRepository {
         ? item.copyWith(barcode: cleanBarcode)
         : item.copyWith(clearBarcode: true);
 
-    if (effective.isCustomSyncable && hasBarcode) {
-      final byBarcode = await db.query(
-        'foods',
-        where: "barcode = ? AND deleted_at IS NULL AND source != 'taco'",
-        whereArgs: [cleanBarcode],
-        limit: 1,
-      );
-      if (byBarcode.isNotEmpty) {
-        final existing = FoodItem.fromDbMap(byBarcode.first);
+    if (effective.isCustomSyncable) {
+      FoodItem? duplicate;
+
+      // 1. Deduplicate active custom food by exact barcode when present
+      if (hasBarcode) {
+        final byBarcode = await db.query(
+          'foods',
+          where: "barcode = ? AND deleted_at IS NULL AND source != 'taco'",
+          whereArgs: [cleanBarcode],
+          limit: 1,
+        );
+        if (byBarcode.isNotEmpty) {
+          duplicate = FoodItem.fromDbMap(byBarcode.first);
+        }
+      }
+
+      // 2. If saving a new ID (not editing an existing row by ID), deduplicate
+      //    active custom foods by normalized name + compatible brand
+      if (duplicate == null) {
+        final existingById = await db.query(
+          'foods',
+          columns: ['id'],
+          where: 'id = ?',
+          whereArgs: [effective.id],
+          limit: 1,
+        );
+        if (existingById.isEmpty) {
+          final activeCustomRows = await db.query(
+            'foods',
+            where: "deleted_at IS NULL AND source != 'taco'",
+            orderBy: 'updated_at DESC',
+          );
+          for (final row in activeCustomRows) {
+            final existing = FoodItem.fromDbMap(row);
+            if (existing.isRecipe != effective.isRecipe) continue;
+            if (isSameNormalizedCustomFood(
+              existingName: existing.name,
+              existingBrand: existing.brand,
+              candidateName: effective.name,
+              candidateBrand: effective.brand,
+            )) {
+              duplicate = existing;
+              break;
+            }
+          }
+        }
+      }
+
+      if (duplicate != null) {
+        final mergedBarcode = hasBarcode
+            ? cleanBarcode
+            : (duplicate.barcode?.trim().isNotEmpty == true
+                ? duplicate.barcode!.trim()
+                : null);
+        final mergedBrand =
+            (effective.brand != null && effective.brand!.trim().isNotEmpty)
+                ? effective.brand!.trim()
+                : duplicate.brand;
         effective = effective.copyWith(
-          id: existing.id,
-          barcode: cleanBarcode,
+          id: duplicate.id,
+          brand: mergedBrand,
+          barcode: mergedBarcode,
+          clearBarcode: mergedBarcode == null,
           updatedAt: effective.updatedAt.toUtc(),
           clearDeletedAt: true,
-          syncedAt: existing.syncedAt ?? effective.syncedAt,
+          syncedAt: duplicate.syncedAt ?? effective.syncedAt,
         );
       }
     }

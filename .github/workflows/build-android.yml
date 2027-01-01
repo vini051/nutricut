@@ -21,7 +21,7 @@ jobs:
           channel: 'stable'
       - name: Install dependencies
         run: flutter pub get
-      - name: Resolve Version & Release Tag from pubspec.yaml
+      - name: Resolve Flavor, Version & Release Tag from pubspec.yaml
         id: version
         run: |
           set -euo pipefail
@@ -33,10 +33,11 @@ jobs:
 
           RELEASE_VERSION="$RAW_VERSION"
 
-          # Na branch main, lê a versão do pubspec.yaml (ex: 1.0.0 -> v1.0.0).
-          # Se a tag já existir no repositório em futuros deploys, incrementa o patch
-          # automaticamente (v1.0.1, v1.0.2, ...) para evitar conflito de tag duplicada.
+          # Branch main compila o flavor prod (applicationId com.nutricut.nutricut);
+          # branch dev compila o flavor dev (applicationId com.nutricut.nutricut.dev) para instalação lado a lado.
           if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            FLAVOR="prod"
+            EXPECTED_APP_ID="com.nutricut.nutricut"
             EXISTING_TAGS=$(git ls-remote --tags origin 'refs/tags/v*' | awk '{print $2}' | sed 's|refs/tags/||' | sed 's/\^{}//')
             IFS='.' read -r MAJOR MINOR PATCH <<< "$RELEASE_VERSION"
             MAJOR="${MAJOR:-1}"
@@ -47,16 +48,29 @@ jobs:
               PATCH=$((PATCH + 1))
             done
             RELEASE_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            TAG_NAME="v${RELEASE_VERSION}"
+            APK_FILENAME="NutriCut-${TAG_NAME}.apk"
+            ARTIFACT_NAME="nutricut-prod-release-apk"
+          else
+            FLAVOR="dev"
+            EXPECTED_APP_ID="com.nutricut.nutricut.dev"
+            TAG_NAME="v${RELEASE_VERSION}-dev"
+            APK_FILENAME="nutricut-dev.apk"
+            ARTIFACT_NAME="nutricut-dev-apk"
           fi
 
-          TAG_NAME="v${RELEASE_VERSION}"
-          APK_FILENAME="NutriCut-${TAG_NAME}.apk"
+          RAW_APK_PATH="build/app/outputs/flutter-apk/app-${FLAVOR}-release.apk"
 
-          echo "Resolved release version: ${RELEASE_VERSION} (tag: ${TAG_NAME}, buildNumber: ${GITHUB_RUN_NUMBER})"
+          echo "Resolved flavor=${FLAVOR} appId=${EXPECTED_APP_ID} version=${RELEASE_VERSION} tag=${TAG_NAME} buildNumber=${GITHUB_RUN_NUMBER}"
+          echo "flavor=${FLAVOR}" >> "$GITHUB_OUTPUT"
+          echo "expected_app_id=${EXPECTED_APP_ID}" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "raw_apk_path=${RAW_APK_PATH}" >> "$GITHUB_OUTPUT"
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
       - name: Decode Android Keystore & Configure key.properties
+        id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -65,8 +79,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "::error::Missing one or more required Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
-            exit 1
+            if [ "${{ steps.version.outputs.flavor }}" = "prod" ]; then
+              echo "::error::Missing one or more required Android signing secrets for prod release (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+              exit 1
+            fi
+            echo "::notice::Android release keystore secrets not configured for dev flavor; using Gradle debug-signing fallback."
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/app/upload-keystore.jks
           cat <<EOF > android/key.properties
@@ -76,17 +95,21 @@ jobs:
           storeFile=upload-keystore.jks
           EOF
           ls -lh android/app/upload-keystore.jks android/key.properties
-      - name: Build Android Release APK
+          echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+      - name: Build Android Release APK (${{ steps.version.outputs.flavor }})
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
         run: |
-          flutter build apk --release --no-tree-shake-icons \
+          flutter build apk --release \
+            --flavor "${{ steps.version.outputs.flavor }}" \
+            --no-tree-shake-icons \
             --build-name="${{ steps.version.outputs.version }}" \
             --build-number="${{ github.run_number }}"
-      - name: Verify APK Release Signature & VersionCode
+      - name: Verify APK Signature, Package ID & VersionCode
         run: |
           set -euo pipefail
-          APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
+          APK_PATH="${{ steps.version.outputs.raw_apk_path }}"
+          EXPECTED_APP_ID="${{ steps.version.outputs.expected_app_id }}"
 
           echo "=== Verifying APK Signing Certificate (apksigner v1/v2/v3) ==="
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
@@ -98,34 +121,41 @@ jobs:
           CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_PATH")
           echo "$CERT_INFO"
 
-          if echo "$CERT_INFO" | grep -iq "Android Debug"; then
-            echo "::error::APK assinado com certificado Android Debug!"
-            exit 1
+          if [ "${{ steps.version.outputs.flavor }}" = "prod" ] || [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ]; then
+            if echo "$CERT_INFO" | grep -iq "Android Debug"; then
+              echo "::error::APK assinado com certificado Android Debug!"
+              exit 1
+            fi
+            echo "$CERT_INFO" | grep -iq "CN=NutriCut" || { echo "::error::Certificado inválido! Esperado CN=NutriCut."; exit 1; }
           fi
-          echo "$CERT_INFO" | grep -iq "CN=NutriCut" || { echo "::error::Certificado inválido! Esperado CN=NutriCut."; exit 1; }
 
-          echo "=== Verifying APK VersionCode & VersionName ==="
+          echo "=== Verifying APK Package ID, VersionCode & VersionName ==="
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
           if [ -n "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
             echo "$BADGING"
+            ACTUAL_PKG=$(echo "$BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p")
             ACTUAL_VC=$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+            echo "Embedded package: $ACTUAL_PKG (expected: $EXPECTED_APP_ID)"
             echo "Embedded versionCode: $ACTUAL_VC (expected: ${{ github.run_number }})"
+            if [ "$ACTUAL_PKG" != "$EXPECTED_APP_ID" ]; then
+              echo "::error::APK applicationId ($ACTUAL_PKG) não corresponde ao esperado ($EXPECTED_APP_ID)!"
+              exit 1
+            fi
             if [ "$ACTUAL_VC" != "${{ github.run_number }}" ]; then
               echo "::error::APK versionCode ($ACTUAL_VC) não corresponde ao github.run_number (${{ github.run_number }})!"
               exit 1
             fi
           fi
+      - name: Prepare named APK artifact
+        run: |
+          cp "${{ steps.version.outputs.raw_apk_path }}" "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
+          ls -lh "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: nutricut-release-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
-      - name: Prepare versioned APK for GitHub Release
-        if: github.ref == 'refs/heads/main'
-        run: |
-          cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
-          ls -lh "build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}"
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: build/app/outputs/flutter-apk/${{ steps.version.outputs.apk_filename }}
       - name: Publish GitHub Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -140,9 +170,9 @@ jobs:
 
             ### Principais Recursos
             - **🎙️ Registro por Voz IA:** Dite refeições e receitas proporcionais com transcrição literal (`verbatim_transcript`), consulta automática via Function Calling (`lookup_nutrition_data`) e revisão *Human-in-the-Loop* antes de salvar.
-            - **📷 Visão de Pratos e Scanner de Rótulos:** Fotografe pratos para estimativa de pesos ou tabelas nutricionais para OCR automático normalizado por 100g.
+            - **📷 Visão de Pratos e Scanner de Rótulos:** Fotografe pratos com contexto opcional (texto/voz) para consulta RAG ou tabelas nutricionais para OCR automático normalizado por 100g.
             - **🔍 Leitor de Código de Barras:** Scanner integrado com lanterna e consulta instantânea à base local + **Open Food Facts**.
-            - **🥗 Base Nutricional Híbrida (3 Camadas):** Tabela **TACO** brasileira embarcada 100% offline em SQLite, busca no **Open Food Facts Brasil** e **Base Pessoal** customizada com badges visuais de procedência dos macros.
+            - **🥗 Base Nutricional Híbrida:** Tabela **TACO** brasileira embarcada 100% offline em SQLite, busca no **Open Food Facts Brasil**, **Pesquisa Web** e **Base Pessoal** com badges visuais de procedência dos macros.
             - **☁️ Sincronização Descentralizada via GitHub:** Repositório privado particionado estilo Obsidian (`/logs/YYYY-MM.json`, `/data/custom_foods.json`, `/data/settings.json`), merge LWW com *tombstones* e chaves (`GEMINI_API_KEY` / `GITHUB_PAT`) protegidas no **Android Keystore**.
 
             ### Instalação / Atualização

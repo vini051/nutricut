@@ -1,27 +1,11 @@
-import 'dart:async';
-import 'dart:io';
-import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-import 'package:record/record.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
 import 'package:nutricut/domain/entities/ai_parse_result.dart';
+import 'package:nutricut/presentation/utils/voice_recorder_controller.dart';
 
-class RecordedAudioPayload {
-  final Uint8List bytes;
-  final String mimeType;
-  final Duration duration;
-  final PendingAiTargetMode targetMode;
-
-  const RecordedAudioPayload({
-    required this.bytes,
-    required this.mimeType,
-    required this.duration,
-    this.targetMode = PendingAiTargetMode.meal,
-  });
-}
+export 'package:nutricut/presentation/utils/voice_recorder_controller.dart'
+    show RecordedAudioPayload;
 
 /// Interactive audio recording bottom sheet with real-time microphone waveform,
 /// tabular elapsed timer, haptic cues, optional `Refeição | Receita` mode
@@ -57,189 +41,47 @@ class AudioRecordingSheet extends StatefulWidget {
 }
 
 class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
-  final AudioRecorder _recorder = AudioRecorder();
-  StreamSubscription<Amplitude>? _ampSub;
-  Timer? _timer;
-
+  late final VoiceRecorderController _controller;
   late PendingAiTargetMode _mode;
-  bool _isRecording = false;
-  bool _isFinalizing = false;
-  String? _error;
-  String? _filePath;
-  Duration _elapsed = Duration.zero;
-  final List<double> _waveform = List<double>.filled(28, 0.12, growable: true);
 
   @override
   void initState() {
     super.initState();
     _mode = widget.initialMode;
-    _startRecording();
+    _controller = VoiceRecorderController(
+      onMaxDurationReached: _finishAndReturn,
+    )..addListener(_onRecorderUpdate);
+    _controller.start();
   }
 
-  Future<void> _startRecording() async {
-    try {
-      final hasPermission = await _recorder.hasPermission();
-      if (!mounted) return;
-      if (!hasPermission) {
-        setState(() {
-          _error = 'Permissão de microfone negada.';
-        });
-        return;
-      }
-
-      final tempDir = await getTemporaryDirectory();
-      if (!mounted) return;
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final path = p.join(tempDir.path, 'nutricut_voice_$timestamp.m4a');
-
-      await _recorder.start(
-        const RecordConfig(
-          encoder: AudioEncoder.aacLc,
-          bitRate: 96000,
-          sampleRate: 24000,
-          numChannels: 1,
-        ),
-        path: path,
-      );
-
-      if (!mounted) {
-        try {
-          await _recorder.stop();
-          final f = File(path);
-          if (await f.exists()) await f.delete();
-        } catch (_) {}
-        return;
-      }
-
-      _filePath = path;
-      await AppHaptics.medium();
-      if (!mounted) return;
-
-      _ampSub = _recorder
-          .onAmplitudeChanged(const Duration(milliseconds: 80))
-          .listen((amp) {
-        if (!mounted) return;
-        // Convert dBFS (-55..0) into normalized bar height (0.12..1.0)
-        final current = amp.current.isFinite ? amp.current : -55.0;
-        final normalized = ((current + 55) / 55).clamp(0.12, 1.0);
-        setState(() {
-          _waveform.removeAt(0);
-          _waveform.add(normalized);
-        });
-      });
-
-      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        setState(() {
-          _elapsed += const Duration(seconds: 1);
-        });
-        // Guard against overly long recordings (> 90s)
-        if (_elapsed.inSeconds >= 90) {
-          _finishAndReturn();
-        }
-      });
-
-      if (mounted) {
-        setState(() => _isRecording = true);
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = 'Não foi possível iniciar o gravador de áudio: $e';
-        });
-      }
-    }
+  void _onRecorderUpdate() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _cancelRecording() async {
-    _timer?.cancel();
-    await _ampSub?.cancel();
-    _ampSub = null;
-    try {
-      if (_isRecording) {
-        await _recorder.stop();
-      }
-      if (_filePath != null) {
-        final f = File(_filePath!);
-        if (await f.exists()) await f.delete();
-      }
-    } catch (_) {}
-    _isRecording = false;
-    await AppHaptics.light();
+    await _controller.cancel();
     if (mounted) Navigator.of(context).pop(null);
   }
 
   Future<void> _finishAndReturn() async {
-    if (_isFinalizing || !_isRecording) return;
-    setState(() => _isFinalizing = true);
-    _timer?.cancel();
-    await _ampSub?.cancel();
-    _ampSub = null;
-
-    try {
-      final path = await _recorder.stop();
-      _isRecording = false;
-      await AppHaptics.confirm();
-      final effectivePath = path ?? _filePath;
-      if (effectivePath == null) {
-        if (mounted) Navigator.of(context).pop(null);
-        return;
-      }
-
-      final file = File(effectivePath);
-      if (!await file.exists()) {
-        if (mounted) Navigator.of(context).pop(null);
-        return;
-      }
-
-      final bytes = await file.readAsBytes();
-      // Clean temporary recording right after reading into memory
-      try {
-        await file.delete();
-      } catch (_) {}
-
-      if (mounted) {
-        Navigator.of(context).pop(
-          RecordedAudioPayload(
-            bytes: bytes,
-            mimeType: 'audio/mp4',
-            duration: _elapsed,
-            targetMode: _mode,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _isFinalizing = false;
-          _error = 'Erro ao finalizar áudio: $e';
-        });
-      }
-    }
+    final payload = await _controller.stopAndReadPayload(targetMode: _mode);
+    if (mounted) Navigator.of(context).pop(payload);
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
-    _ampSub?.cancel();
-    _ampSub = null;
-    if (_isRecording) {
-      unawaited(_recorder.stop().catchError((_) => null));
-    }
-    _recorder.dispose();
+    _controller.removeListener(_onRecorderUpdate);
+    _controller.dispose();
     super.dispose();
-  }
-
-  String _formatDuration(Duration d) {
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$m:$s';
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isRecipe = _mode == PendingAiTargetMode.recipe;
+    final isRecording = _controller.isRecording;
+    final isFinalizing = _controller.isFinalizing;
+    final error = _controller.error;
 
     return SafeArea(
       child: Padding(
@@ -272,7 +114,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                   ),
                 ],
                 selected: {_mode},
-                onSelectionChanged: _isFinalizing
+                onSelectionChanged: isFinalizing
                     ? null
                     : (sel) {
                         AppHaptics.selection();
@@ -282,11 +124,11 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
               const SizedBox(height: 16),
             ] else
               const SizedBox(height: 4),
-            if (_error != null) ...[
+            if (error != null) ...[
               const Icon(Icons.mic_off_rounded, color: AppTheme.coral, size: 42),
               const SizedBox(height: 12),
               Text(
-                _error!,
+                error,
                 textAlign: TextAlign.center,
                 style: TextStyle(color: scheme.onSurface, fontSize: 14),
               ),
@@ -339,7 +181,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.center,
-                  children: _waveform.map((amp) {
+                  children: _controller.waveform.map((amp) {
                     final barColor =
                         isRecipe ? AppTheme.violetFiber : AppTheme.emerald;
                     return AnimatedContainer(
@@ -360,7 +202,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
 
               const SizedBox(height: 14),
               Text(
-                _formatDuration(_elapsed),
+                VoiceRecorderController.formatDuration(_controller.elapsed),
                 style: AppTheme.tabular(
                   TextStyle(
                     fontSize: 28,
@@ -375,7 +217,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: _isFinalizing ? null : _cancelRecording,
+                      onPressed: isFinalizing ? null : _cancelRecording,
                       icon: const Icon(Icons.close_rounded),
                       label: const Text('Cancelar'),
                     ),
@@ -384,10 +226,10 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                   Expanded(
                     flex: 2,
                     child: FilledButton.icon(
-                      onPressed: (_isFinalizing || !_isRecording)
+                      onPressed: (isFinalizing || !isRecording)
                           ? null
                           : _finishAndReturn,
-                      icon: _isFinalizing
+                      icon: isFinalizing
                           ? const SizedBox(
                               width: 18,
                               height: 18,
@@ -398,7 +240,7 @@ class _AudioRecordingSheetState extends State<AudioRecordingSheet> {
                             )
                           : const Icon(Icons.auto_awesome_rounded),
                       label: Text(
-                        _isFinalizing
+                        isFinalizing
                             ? 'Preparando...'
                             : (isRecipe
                                 ? 'Montar Receita com IA'

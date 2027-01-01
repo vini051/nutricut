@@ -27,6 +27,15 @@ enum NutritionDataSource {
   final String apiValue;
   final String displayLabel;
 
+  /// Asymmetric default persistence policy: anchored external sources
+  /// (`OPEN_FOOD_FACTS` and `WEB_SEARCH`) default to `saveToBase = true` so
+  /// verified products are automatically promoted into `custom_foods` upon
+  /// confirmation (with an opt-out switch). Unanchored `AI_ESTIMATE` and
+  /// already-local `TACO`/`CUSTOM` items default to `false`.
+  bool get defaultSaveToBase =>
+      this == NutritionDataSource.openFoodFacts ||
+      this == NutritionDataSource.webSearch;
+
   static NutritionDataSource fromApiValue(String? raw) {
     final normalized = (raw ?? '').trim().toUpperCase();
     for (final value in NutritionDataSource.values) {
@@ -137,7 +146,7 @@ class DraftMealItem {
   final String source; // input method: audio_ai, vision_ai, barcode, manual, favorite
   final NutritionDataSource nutritionSource;
   final bool canSaveAsCustomFood;
-  final bool saveAsCustomFood;
+  final bool? _saveAsCustomFoodOverride;
   final bool editedInReview;
   final List<NutritionAlternative> alternatives;
 
@@ -157,10 +166,17 @@ class DraftMealItem {
     this.source = 'manual',
     this.nutritionSource = NutritionDataSource.aiEstimate,
     this.canSaveAsCustomFood = false,
-    this.saveAsCustomFood = false,
+    bool? saveAsCustomFood,
     this.editedInReview = false,
     this.alternatives = const [],
-  });
+  }) : _saveAsCustomFoodOverride = saveAsCustomFood;
+
+  /// Effective "Salvar nos Meus Alimentos" flag: respects explicit toggle
+  /// overrides and otherwise applies the asymmetric reliability default
+  /// (`true` for `OPEN_FOOD_FACTS` & `WEB_SEARCH`, `false` for `AI_ESTIMATE`,
+  /// `TACO`, and `CUSTOM`).
+  bool get saveAsCustomFood =>
+      _saveAsCustomFoodOverride ?? nutritionSource.defaultSaveToBase;
 
   double get kcal => _safeScalePer100g(kcalPer100g, grams);
   double get protein => _safeScalePer100g(proteinPer100g, grams);
@@ -173,7 +189,7 @@ class DraftMealItem {
       nutritionSource == NutritionDataSource.webSearch ||
       nutritionSource == NutritionDataSource.aiEstimate;
 
-  /// Deterministic eligibility rule for "Só salvar na base (N)" and opt-in
+  /// Deterministic eligibility rule for "Só salvar na base (N)" and
   /// persistence in `custom_foods`: eligible ONLY for external sources
   /// (`OPEN_FOOD_FACTS`, `WEB_SEARCH`, `AI_ESTIMATE`, label OCR) OR when name
   /// or per-100g macros were edited during review. Intact `TACO` and unedited
@@ -220,15 +236,20 @@ class DraftMealItem {
       source: source ?? this.source,
       nutritionSource: nutritionSource ?? this.nutritionSource,
       canSaveAsCustomFood: canSaveAsCustomFood ?? this.canSaveAsCustomFood,
-      saveAsCustomFood: saveAsCustomFood ?? this.saveAsCustomFood,
+      saveAsCustomFood: saveAsCustomFood ?? _saveAsCustomFoodOverride,
       editedInReview: editedInReview ?? this.editedInReview,
       alternatives: alternatives ?? this.alternatives,
     );
   }
 
-  /// Replaces food identity & macros from a local candidate while preserving
-  /// the current portion mass (`grams`) and retained search alternatives.
+  /// Replaces food identity & macros from a candidate while preserving the
+  /// current portion mass (`grams`) and retained search alternatives.
+  /// Clears `saveAsCustomFood` to `false` when swapping into a local `TACO` or
+  /// `CUSTOM` item, and preserves the current switch state if the replacement
+  /// remains an external `OFF`/`WEB_SEARCH` item.
   DraftMealItem swappedWithAlternative(NutritionAlternative alt) {
+    final isLocalTarget = alt.source == NutritionDataSource.taco ||
+        alt.source == NutritionDataSource.custom;
     return DraftMealItem(
       tempId: tempId,
       foodId: alt.id,
@@ -244,8 +265,8 @@ class DraftMealItem {
       householdMeasureNote: householdMeasureNote,
       source: source,
       nutritionSource: alt.source,
-      canSaveAsCustomFood: false,
-      saveAsCustomFood: false,
+      canSaveAsCustomFood: !isLocalTarget,
+      saveAsCustomFood: isLocalTarget ? false : saveAsCustomFood,
       editedInReview: false,
       alternatives: alternatives,
     );
@@ -257,11 +278,13 @@ class DraftMealItem {
     double? grams,
     String source = 'manual',
     bool canSaveAsCustomFood = false,
-    bool saveAsCustomFood = false,
+    bool? saveAsCustomFood,
     bool editedInReview = false,
     List<NutritionAlternative> alternatives = const [],
   }) {
     final safeGrams = grams ?? food.defaultServingG;
+    final resolvedNutritionSource =
+        NutritionDataSource.fromFoodSource(food.source);
     return DraftMealItem(
       tempId: tempId,
       foodId: food.id,
@@ -276,9 +299,10 @@ class DraftMealItem {
       fiberPer100g: food.fiberPer100g,
       householdMeasureNote: food.defaultServingLabel,
       source: source,
-      nutritionSource: NutritionDataSource.fromFoodSource(food.source),
+      nutritionSource: resolvedNutritionSource,
       canSaveAsCustomFood: canSaveAsCustomFood,
-      saveAsCustomFood: saveAsCustomFood,
+      saveAsCustomFood:
+          saveAsCustomFood ?? resolvedNutritionSource.defaultSaveToBase,
       editedInReview: editedInReview,
       alternatives: alternatives,
     );
@@ -325,17 +349,13 @@ class DraftMealItem {
 }
 
 /// Resolves the exact subset of items that "Só salvar na base (N)" will save
-/// into `custom_foods`:
-/// - 0 eligible items -> empty (button hidden)
-/// - 1 eligible item -> that item directly (no need to toggle switch first)
-/// - 2+ eligible items -> only switch-selected items if any switch is ON,
-///   otherwise all eligible items.
+/// into `custom_foods`: strictly eligible items whose switch
+/// (`saveAsCustomFood`) is ON (`true`). Returns empty when `N == 0` so the
+/// secondary button hides coherently with the visual state of the switches.
 List<DraftMealItem> resolveItemsToSaveToCatalog(List<DraftMealItem> items) {
-  final eligible = items.where((i) => i.isEligibleForCatalogSave).toList();
-  if (eligible.isEmpty) return const [];
-  if (eligible.length == 1) return eligible;
-  final optedIn = eligible.where((i) => i.saveAsCustomFood).toList();
-  return optedIn.isNotEmpty ? optedIn : eligible;
+  return items
+      .where((i) => i.isEligibleForCatalogSave && i.saveAsCustomFood)
+      .toList();
 }
 
 /// Result returned by Gemini audio, dish vision, or text fallback parsing.
@@ -454,6 +474,10 @@ class PendingAiInput {
   final String? mimeType;
   final Duration? audioDuration;
   final String? textDescription;
+  final String? textContext;
+  final Uint8List? contextAudioBytes;
+  final String? contextAudioMimeType;
+  final Duration? contextAudioDuration;
   final String? initialBarcode;
   final String errorMessage;
   final DateTime failedAt;
@@ -465,12 +489,22 @@ class PendingAiInput {
     this.mimeType,
     this.audioDuration,
     this.textDescription,
+    this.textContext,
+    this.contextAudioBytes,
+    this.contextAudioMimeType,
+    this.contextAudioDuration,
     this.initialBarcode,
     required this.errorMessage,
     required this.failedAt,
   });
 
   bool get isRecipeMode => targetMode == PendingAiTargetMode.recipe;
+
+  bool get hasTextContext =>
+      textContext != null && textContext!.trim().isNotEmpty;
+
+  bool get hasAudioContext =>
+      contextAudioBytes != null && contextAudioBytes!.isNotEmpty;
 
   String get inputSummaryLabel {
     switch (kind) {
@@ -484,9 +518,15 @@ class PendingAiInput {
             : '$prefix preservado';
       case PendingAiInputKind.dishPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
+        final ctxTags = <String>[
+          if (hasTextContext) 'texto',
+          if (hasAudioContext) 'áudio',
+        ];
+        final ctxSuffix =
+            ctxTags.isNotEmpty ? ' + ${ctxTags.join(' + ')}' : '';
         return kb > 0
-            ? 'Foto do prato ($kb KB) preservada'
-            : 'Foto do prato preservada';
+            ? 'Foto do prato ($kb KB$ctxSuffix) preservada'
+            : 'Foto do prato$ctxSuffix preservada';
       case PendingAiInputKind.labelPhoto:
         final kb = bytes != null ? (bytes!.length / 1024).round() : 0;
         return kb > 0
@@ -528,6 +568,7 @@ NutritionDataSource resolveNutritionSourceForLog(
     case 'taco':
       return NutritionDataSource.taco;
     case 'custom':
+    case 'recipe':
       return NutritionDataSource.custom;
     case 'barcode':
     case 'open_food_facts':

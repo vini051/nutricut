@@ -110,15 +110,19 @@ class CalorieRingCard extends StatelessWidget {
                     children: [
                       Row(
                         children: [
-                          Text(
-                            'Calorias',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurfaceVariant,
+                          Expanded(
+                            child: Text(
+                              'Calorias',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurfaceVariant,
+                              ),
                             ),
                           ),
-                          const Spacer(),
+                          const SizedBox(width: 6),
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 8,
@@ -142,31 +146,35 @@ class CalorieRingCard extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      RichText(
-                        text: TextSpan(
-                          children: [
-                            TextSpan(
-                              text: '${consumedKcal.round()}',
-                              style: AppTheme.tabular(
-                                TextStyle(
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: -0.7,
-                                  color: scheme.onSurface,
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: RichText(
+                          text: TextSpan(
+                            children: [
+                              TextSpan(
+                                text: '${consumedKcal.round()}',
+                                style: AppTheme.tabular(
+                                  TextStyle(
+                                    fontSize: 28,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: -0.7,
+                                    color: scheme.onSurface,
+                                  ),
                                 ),
                               ),
-                            ),
-                            TextSpan(
-                              text: ' / ${settings.dailyKcalGoal} kcal',
-                              style: AppTheme.tabular(
-                                TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
-                                  color: scheme.onSurfaceVariant,
+                              TextSpan(
+                                text: ' / ${settings.dailyKcalGoal} kcal',
+                                style: AppTheme.tabular(
+                                  TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w500,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                       const SizedBox(height: 10),
@@ -184,19 +192,23 @@ class CalorieRingCard extends StatelessWidget {
                       const SizedBox(height: 8),
                       Row(
                         children: [
-                          Icon(
+                          const Icon(
                             Icons.eco_outlined,
                             size: 13,
                             color: AppTheme.violetFiber,
                           ),
                           const SizedBox(width: 4),
-                          Text(
-                            'Fibras: ${totals.fiber.toStringAsFixed(1)}g',
-                            style: AppTheme.tabular(
-                              TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: scheme.onSurfaceVariant,
+                          Expanded(
+                            child: Text(
+                              'Fibras: ${totals.fiber.toStringAsFixed(1)}g',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.tabular(
+                                TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: scheme.onSurfaceVariant,
+                                ),
                               ),
                             ),
                           ),
@@ -289,39 +301,50 @@ class _PrimaryProteinBar extends StatelessWidget {
                 color: AppTheme.emerald,
               ),
               const SizedBox(width: 6),
-              Text(
-                'Proteína ($pct%)',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
+              Expanded(
+                child: Text(
+                  'Proteína ($pct%)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
                 ),
               ),
-              const Spacer(),
-              RichText(
-                text: TextSpan(
-                  children: [
-                    TextSpan(
-                      text: '${consumed.toStringAsFixed(1)}g',
-                      style: AppTheme.tabular(
-                        const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: AppTheme.emerald,
+              const SizedBox(width: 6),
+              Flexible(
+                flex: 0,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: RichText(
+                    text: TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '${consumed.toStringAsFixed(1)}g',
+                          style: AppTheme.tabular(
+                            const TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w800,
+                              color: AppTheme.emerald,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    TextSpan(
-                      text: ' / ${goal.round()}g',
-                      style: AppTheme.tabular(
-                        TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: scheme.onSurfaceVariant,
+                        TextSpan(
+                          text: ' / ${goal.round()}g',
+                          style: AppTheme.tabular(
+                            TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
                         ),
-                      ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             ],
@@ -390,20 +413,26 @@ class _SecondaryMacroBar extends StatelessWidget {
       children: [
         Row(
           children: [
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurfaceVariant,
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 4),
             Text(
               '${consumed.round()}/${goal.round()}g',
+              maxLines: 1,
+              softWrap: false,
               style: AppTheme.tabular(
                 TextStyle(
-                  fontSize: 12.5,
+                  fontSize: 12,
                   fontWeight: FontWeight.w700,
                   color: exceeded ? AppTheme.coral : scheme.onSurface,
                 ),

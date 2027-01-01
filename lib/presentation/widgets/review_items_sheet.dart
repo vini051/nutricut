@@ -146,7 +146,8 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
   @override
   void initState() {
     super.initState();
-    // Always enforce opt-in default (saveAsCustomFood == false unless explicitly set)
+    // Respect each DraftMealItem's asymmetric saveAsCustomFood state
+    // (true by default for OFF/WEB_SEARCH, false for AI_ESTIMATE/TACO/CUSTOM).
     _items = List<DraftMealItem>.from(widget.initialItems);
     _selectedMealType = widget.initialMealType;
     _mealChipKeys = {for (final type in MealType.values) type: GlobalKey()};
@@ -752,94 +753,196 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                       if (!widget.isEditingExisting)
                         Padding(
                           padding: const EdgeInsets.only(top: 2, bottom: 4),
-                          child: Row(
-                            key: const Key('review_scrollable_actions_row'),
-                            children: [
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  key: const Key('review_add_from_base_button'),
-                                  onPressed: _addItemFromBase,
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: AppTheme.emerald,
-                                    side: BorderSide(
-                                      color: AppTheme.emerald.withValues(
-                                        alpha: 0.45,
-                                      ),
-                                    ),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 11,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                  ),
-                                  icon: const Icon(Icons.add_rounded, size: 17),
-                                  label: const Text(
-                                    'Adicionar da base',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              if (activeItems.length >= 2) ...[
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: OutlinedButton.icon(
-                                    key: const Key(
-                                      'review_group_as_recipe_button',
-                                    ),
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: AppTheme.violetFiber,
-                                      side: BorderSide(
-                                        color: AppTheme.violetFiber.withValues(
-                                          alpha: 0.5,
-                                        ),
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 11,
-                                      ),
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(14),
-                                      ),
-                                    ),
-                                    onPressed: _isSubmitting
-                                        ? null
-                                        : () async {
-                                            setState(
-                                              () => _isSubmitting = true,
-                                            );
-                                            await AppHaptics.selection();
-                                            if (!context.mounted) return;
-                                            Navigator.of(context).pop(
-                                              ReviewConfirmResult(
-                                                items: activeItems,
-                                                mealType: _selectedMealType,
-                                                saveCustomFoods: false,
-                                                groupAsRecipeRequested: true,
-                                              ),
-                                            );
-                                          },
-                                    icon: const Icon(
-                                      Icons.menu_book_rounded,
-                                      size: 16,
-                                    ),
-                                    label: const Text(
-                                      'Agrupar como Receita',
-                                      overflow: TextOverflow.ellipsis,
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final showRecipeBtn = activeItems.length >= 2;
+                              final addLabel = showRecipeBtn
+                                  ? 'Adicionar'
+                                  : 'Adicionar da base';
+                              const recipeLabel = 'Criar Receita';
+                              final scaler = MediaQuery.textScalerOf(context);
+                              final textDir = Directionality.of(context);
+
+                              double sharedFontSize = 12.5;
+                              const double iconSize = 15.0;
+                              const double iconGap = 4.0;
+                              const double hPad = 8.0;
+                              const double rowGap = 8.0;
+                              const int addFlex = 43;
+                              const int recipeFlex = 57;
+
+                              if (showRecipeBtn &&
+                                  constraints.maxWidth.isFinite &&
+                                  constraints.maxWidth > 0) {
+                                final addBudget =
+                                    ((constraints.maxWidth - rowGap) *
+                                            addFlex /
+                                            (addFlex + recipeFlex)) -
+                                        (hPad * 2) -
+                                        iconSize -
+                                        iconGap -
+                                        4.0;
+                                final recipeBudget =
+                                    ((constraints.maxWidth - rowGap) *
+                                            recipeFlex /
+                                            (addFlex + recipeFlex)) -
+                                        (hPad * 2) -
+                                        iconSize -
+                                        iconGap -
+                                        4.0;
+
+                                double measureWidth(String text, double size) {
+                                  final tp = TextPainter(
+                                    text: TextSpan(
+                                      text: text,
                                       style: TextStyle(
-                                        fontSize: 12.5,
+                                        fontSize: size,
                                         fontWeight: FontWeight.w700,
                                       ),
                                     ),
+                                    maxLines: 1,
+                                    textScaler: scaler,
+                                    textDirection: textDir,
+                                  )..layout();
+                                  return tp.width;
+                                }
+
+                                // Step down ONE uniform font size across both buttons
+                                // only if either label would exceed its slot budget.
+                                while (sharedFontSize > 9.5 &&
+                                    (measureWidth(addLabel, sharedFontSize) >
+                                            addBudget ||
+                                        measureWidth(
+                                              recipeLabel,
+                                              sharedFontSize,
+                                            ) >
+                                            recipeBudget)) {
+                                  sharedFontSize -= 0.5;
+                                }
+                              }
+
+                              final sharedTextStyle = TextStyle(
+                                fontSize: sharedFontSize,
+                                fontWeight: FontWeight.w700,
+                              );
+
+                              return Row(
+                                key: const Key('review_scrollable_actions_row'),
+                                children: [
+                                  Expanded(
+                                    flex: showRecipeBtn ? addFlex : 1,
+                                    child: OutlinedButton(
+                                      key: const Key(
+                                        'review_add_from_base_button',
+                                      ),
+                                      onPressed: _addItemFromBase,
+                                      style: OutlinedButton.styleFrom(
+                                        foregroundColor: AppTheme.emerald,
+                                        side: BorderSide(
+                                          color: AppTheme.emerald.withValues(
+                                            alpha: 0.45,
+                                          ),
+                                        ),
+                                        minimumSize: const Size(0, 40),
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: hPad,
+                                          vertical: 10,
+                                        ),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(14),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          const Icon(
+                                            Icons.add_rounded,
+                                            size: iconSize,
+                                          ),
+                                          const SizedBox(width: iconGap),
+                                          Text(
+                                            addLabel,
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            style: sharedTextStyle,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ],
+                                  if (showRecipeBtn) ...[
+                                    const SizedBox(width: rowGap),
+                                    Expanded(
+                                      flex: recipeFlex,
+                                      child: OutlinedButton(
+                                        key: const Key(
+                                          'review_group_as_recipe_button',
+                                        ),
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: AppTheme.violetFiber,
+                                          side: BorderSide(
+                                            color: AppTheme.violetFiber
+                                                .withValues(alpha: 0.5),
+                                          ),
+                                          minimumSize: const Size(0, 40),
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: hPad,
+                                            vertical: 10,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(14),
+                                          ),
+                                        ),
+                                        onPressed: _isSubmitting
+                                            ? null
+                                            : () async {
+                                                setState(
+                                                  () => _isSubmitting = true,
+                                                );
+                                                await AppHaptics.selection();
+                                                if (!context.mounted) return;
+                                                Navigator.of(context).pop(
+                                                  ReviewConfirmResult(
+                                                    items: activeItems,
+                                                    mealType: _selectedMealType,
+                                                    saveCustomFoods: false,
+                                                    groupAsRecipeRequested:
+                                                        true,
+                                                  ),
+                                                );
+                                              },
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            const Icon(
+                                              Icons.menu_book_rounded,
+                                              size: iconSize,
+                                            ),
+                                            const SizedBox(width: iconGap),
+                                            Text(
+                                              recipeLabel,
+                                              maxLines: 1,
+                                              softWrap: false,
+                                              style: sharedTextStyle,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              );
+                            },
                           ),
                         ),
                     ],
@@ -861,27 +964,38 @@ class _ReviewItemsSheetState extends State<ReviewItemsSheet> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        _MiniTotalPill(
-                          label: 'Total',
-                          value: '${_totalKcal.round()} kcal',
-                          color: scheme.onSurface,
-                          bold: true,
+                        Flexible(
+                          child: _MiniTotalPill(
+                            label: 'Total',
+                            value: '${_totalKcal.round()} kcal',
+                            color: scheme.onSurface,
+                            bold: true,
+                          ),
                         ),
-                        _MiniTotalPill(
-                          label: 'Prot',
-                          value: '${_totalProtein.toStringAsFixed(1)}g',
-                          color: AppTheme.emerald,
-                          bold: true,
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: _MiniTotalPill(
+                            label: 'Prot',
+                            value: '${_totalProtein.toStringAsFixed(1)}g',
+                            color: AppTheme.emerald,
+                            bold: true,
+                          ),
                         ),
-                        _MiniTotalPill(
-                          label: 'Carb',
-                          value: '${_totalCarbs.toStringAsFixed(1)}g',
-                          color: AppTheme.skyCarbs,
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: _MiniTotalPill(
+                            label: 'Carb',
+                            value: '${_totalCarbs.toStringAsFixed(1)}g',
+                            color: AppTheme.skyCarbs,
+                          ),
                         ),
-                        _MiniTotalPill(
-                          label: 'Gord',
-                          value: '${_totalFat.toStringAsFixed(1)}g',
-                          color: AppTheme.amber,
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: _MiniTotalPill(
+                            label: 'Gord',
+                            value: '${_totalFat.toStringAsFixed(1)}g',
+                            color: AppTheme.amber,
+                          ),
                         ),
                       ],
                     ),
@@ -1343,7 +1457,7 @@ class _EditableDraftItemCardState extends State<_EditableDraftItemCard> {
               ),
               const SizedBox(width: 6),
               SizedBox(
-                width: 82,
+                width: 78,
                 child: TextField(
                   key: Key('review_grams_field_${item.tempId}'),
                   controller: _gramsCtrl,
@@ -1913,6 +2027,7 @@ class _EditDraftMacrosSheetState extends State<_EditDraftMacrosSheet> {
         fiberPer100g: nextFiber,
         editedInReview: i.editedInReview || didModify,
         canSaveAsCustomFood: i.canSaveAsCustomFood || didModify,
+        saveAsCustomFood: didModify ? true : i.saveAsCustomFood,
       ),
     );
   }
@@ -2078,7 +2193,7 @@ class _QuickAdjustButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: highlighted
@@ -2091,13 +2206,17 @@ class _QuickAdjustButton extends StatelessWidget {
                   : scheme.outline,
             ),
           ),
-          child: Text(
-            label,
-            style: AppTheme.tabular(
-              TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                color: highlighted ? AppTheme.emerald : scheme.onSurface,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              maxLines: 1,
+              style: AppTheme.tabular(
+                TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: highlighted ? AppTheme.emerald : scheme.onSurface,
+                ),
               ),
             ),
           ),
@@ -2125,18 +2244,29 @@ class _MiniTotalPill extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          label,
-          style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            label,
+            maxLines: 1,
+            style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+          ),
         ),
-        Text(
-          value,
-          style: AppTheme.tabular(
-            TextStyle(
-              fontSize: bold ? 14.5 : 13,
-              fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
-              color: color,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: AppTheme.tabular(
+              TextStyle(
+                fontSize: bold ? 14.5 : 13,
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
+                color: color,
+              ),
             ),
           ),
         ),

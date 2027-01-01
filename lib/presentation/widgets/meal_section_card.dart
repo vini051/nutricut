@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:nutricut/core/theme/app_theme.dart';
 import 'package:nutricut/core/utils/haptics.dart';
+import 'package:nutricut/domain/entities/ai_parse_result.dart';
+import 'package:nutricut/domain/entities/food_item.dart';
 import 'package:nutricut/domain/entities/meal_log_entry.dart';
 import 'package:nutricut/domain/entities/meal_type.dart';
+import 'package:nutricut/presentation/widgets/food_source_badge.dart';
 
 /// Expandable meal period card showing kcal & protein subtotals, individual
 /// food entries with fast portion editing, deletion, bidirectional meal copy,
@@ -10,6 +13,7 @@ import 'package:nutricut/domain/entities/meal_type.dart';
 class MealSectionCard extends StatefulWidget {
   final MealType mealType;
   final List<MealLogEntry> entries;
+  final Map<String, FoodItem> customFoodsById;
   final VoidCallback onAddToMeal;
   final ValueChanged<MealLogEntry> onEditEntry;
   final ValueChanged<MealLogEntry> onDeleteEntry;
@@ -23,6 +27,7 @@ class MealSectionCard extends StatefulWidget {
     super.key,
     required this.mealType,
     required this.entries,
+    this.customFoodsById = const {},
     required this.onAddToMeal,
     required this.onEditEntry,
     required this.onDeleteEntry,
@@ -285,16 +290,20 @@ class _MealSectionCardState extends State<MealSectionCard> {
           ),
           if (hasItems && _expanded) ...[
             const Divider(),
-            ...widget.entries.map(
-              (entry) => _MealEntryRow(
+            ...widget.entries.map((entry) {
+              final linkedFood = entry.foodId != null
+                  ? widget.customFoodsById[entry.foodId!]
+                  : null;
+              return _MealEntryRow(
                 entry: entry,
+                linkedFood: linkedFood,
                 onTap: () => widget.onEditEntry(entry),
                 onLongPress: widget.onLongPressEntry != null
                     ? () => widget.onLongPressEntry!(entry)
                     : null,
                 onDelete: () => widget.onDeleteEntry(entry),
-              ),
-            ),
+              );
+            }),
             InkWell(
               onTap: widget.onAddToMeal,
               child: Padding(
@@ -325,12 +334,14 @@ class _MealSectionCardState extends State<MealSectionCard> {
 
 class _MealEntryRow extends StatelessWidget {
   final MealLogEntry entry;
+  final FoodItem? linkedFood;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback onDelete;
 
   const _MealEntryRow({
     required this.entry,
+    this.linkedFood,
     required this.onTap,
     this.onLongPress,
     required this.onDelete,
@@ -339,6 +350,14 @@ class _MealEntryRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final nutritionSource = resolveNutritionSourceForLog(
+      entry,
+      linkedFood: linkedFood,
+    );
+    // O(1) recipe resolution via linkedFood; if foodId is null or hard-deleted,
+    // falls back safely to Personalizado (blue) with isRecipe = false.
+    final isRecipe = linkedFood?.isRecipe == true;
+
     return Dismissible(
       key: ValueKey(entry.id),
       direction: DismissDirection.endToStart,
@@ -377,19 +396,19 @@ class _MealEntryRow extends StatelessWidget {
                             ),
                           ),
                         ),
-                        if (entry.source.contains('ai')) ...[
-                          const SizedBox(width: 6),
-                          Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 13,
-                            color: scheme.primary.withValues(alpha: 0.85),
-                          ),
-                        ],
+                        const SizedBox(width: 5),
+                        NutritionSourceHomeIcon(
+                          key: Key('home_entry_source_icon_${entry.id}'),
+                          source: nutritionSource,
+                          isRecipe: isRecipe,
+                        ),
                       ],
                     ),
                     const SizedBox(height: 2),
                     Text(
                       '${entry.grams.round()}g • P ${entry.protein.toStringAsFixed(1)}g  C ${entry.carbs.toStringAsFixed(1)}g  G ${entry.fat.toStringAsFixed(1)}g',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: AppTheme.tabular(
                         TextStyle(
                           fontSize: 12,

@@ -58,12 +58,15 @@ flutter pub get
 flutter analyze
 flutter test
 
-# 3. Compilar APK de Release (universal)
-flutter build apk --release
+# 3. Compilar APK de Desenvolvimento AOT (instala lado a lado como "NutriCut DEV" / com.nutricut.nutricut.dev)
+flutter build apk --release --flavor dev
 
-# 4. (Recomendado) Compilar APKs menores por arquitetura (arm64-v8a / armeabi-v7a)
-flutter build apk --release --split-per-abi
+# 4. Compilar APK de Produção (instala como "NutriCut" / com.nutricut.nutricut)
+flutter build apk --release --flavor prod
 
-# 5. Build para Windows Desktop (suportado nativamente via sqflite_common_ffi)
+# 5. (Recomendado) Compilar APKs menores por arquitetura (arm64-v8a / armeabi-v7a)
+flutter build apk --release --flavor prod --split-per-abi
+
+# 6. Build para Windows Desktop (suportado nativamente via sqflite_common_ffi)
 flutter build windows --release
 ```

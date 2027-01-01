@@ -262,6 +262,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       if (!draft.grams.isFinite || draft.grams <= 0) continue;
       String? foodId = draft.foodId;
 
+      var savedToCustom = false;
       // Strict opt-in rule: NEVER save voice/photo/OFF/WEB_SEARCH/AI_ESTIMATE
       // items automatically into custom_foods. Persist ONLY when the user
       // explicitly opted in via per-item `draft.saveAsCustomFood == true`.
@@ -272,7 +273,18 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
           now: now,
         );
         foodId = savedFood.id;
+        savedToCustom = true;
       }
+
+      final persistedSource = savedToCustom
+          ? 'custom'
+          : switch (draft.nutritionSource) {
+              NutritionDataSource.taco => 'taco',
+              NutritionDataSource.custom => 'custom',
+              NutritionDataSource.openFoodFacts => 'open_food_facts',
+              NutritionDataSource.webSearch => 'web_search',
+              NutritionDataSource.aiEstimate => draft.source,
+            };
 
       entries.add(
         MealLogEntry(
@@ -287,7 +299,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
           carbsPer100g: draft.carbsPer100g,
           fatPer100g: draft.fatPer100g,
           fiberPer100g: draft.fiberPer100g,
-          source: draft.source,
+          source: persistedSource,
           notes: draft.householdMeasureNote,
           createdAt: now,
           updatedAt: now,
@@ -297,6 +309,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
 
     if (entries.isEmpty) return;
     await ref.read(mealLogRepositoryProvider).saveEntries(entries);
+    ref.invalidate(customFoodLookupMapProvider);
     await reload();
     unawaited(ref.read(syncControllerProvider.notifier).triggerBackgroundPush());
   }
@@ -322,6 +335,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
     }
 
     if (savedCount > 0) {
+      ref.invalidate(customFoodLookupMapProvider);
       unawaited(
         ref.read(syncControllerProvider.notifier).triggerBackgroundPush(),
       );
@@ -336,21 +350,70 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
   }) async {
     final cleanBarcode = draft.barcode?.trim();
     final hasBarcode = cleanBarcode != null && cleanBarcode.isNotEmpty;
-    final reusableCustomId =
-        (draft.foodId != null &&
+    final cleanName = draft.name.trim();
+    final cleanBrand = draft.brand?.trim();
+
+    // Idempotent deduplication: reuse existing active custom food matching
+    // barcode (when non-empty) OR normalized name + compatible brand.
+    FoodItem? existingDuplicate;
+    if (hasBarcode) {
+      final byBarcode = await foodRepo.findByBarcode(cleanBarcode);
+      if (byBarcode != null &&
+          !byBarcode.isDeleted &&
+          byBarcode.isCustomSyncable) {
+        existingDuplicate = byBarcode;
+      }
+    }
+
+    if (existingDuplicate == null &&
+        draft.foodId != null &&
+        draft.foodId!.isNotEmpty &&
+        draft.nutritionSource == NutritionDataSource.custom) {
+      final byId = await foodRepo.findById(draft.foodId!);
+      if (byId != null && !byId.isDeleted && byId.isCustomSyncable) {
+        existingDuplicate = byId;
+      }
+    }
+
+    if (existingDuplicate == null && cleanName.isNotEmpty) {
+      final activeCustoms = await foodRepo.getCustomFoods(includeDeleted: false);
+      for (final existing in activeCustoms) {
+        if (existing.isRecipe) continue;
+        if (FoodRepositoryImpl.isSameNormalizedCustomFood(
+          existingName: existing.name,
+          existingBrand: existing.brand,
+          candidateName: cleanName,
+          candidateBrand: cleanBrand,
+        )) {
+          existingDuplicate = existing;
+          break;
+        }
+      }
+    }
+
+    final resolvedId = existingDuplicate?.id ??
+        ((draft.foodId != null &&
                 draft.foodId!.isNotEmpty &&
                 draft.nutritionSource == NutritionDataSource.custom)
             ? draft.foodId!
-            : 'custom_${_uuid.v4()}';
+            : 'custom_${_uuid.v4()}');
+    final resolvedBarcode = hasBarcode
+        ? cleanBarcode
+        : (existingDuplicate?.barcode?.trim().isNotEmpty == true
+            ? existingDuplicate!.barcode!.trim()
+            : null);
+    final resolvedBrand = (cleanBrand != null && cleanBrand.isNotEmpty)
+        ? cleanBrand
+        : existingDuplicate?.brand;
     final defaultServingG =
         (draft.grams.isFinite && draft.grams > 0) ? draft.grams : 100.0;
 
     final candidate = FoodItem(
-      id: reusableCustomId,
-      name: draft.name.trim(),
-      brand: draft.brand,
-      category: 'Meus Alimentos',
-      barcode: hasBarcode ? cleanBarcode : null,
+      id: resolvedId,
+      name: cleanName,
+      brand: resolvedBrand,
+      category: existingDuplicate?.category ?? 'Meus Alimentos',
+      barcode: resolvedBarcode,
       source: FoodSource.custom,
       kcalPer100g: draft.kcalPer100g,
       proteinPer100g: draft.proteinPer100g,
@@ -358,13 +421,16 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       fatPer100g: draft.fatPer100g,
       fiberPer100g: draft.fiberPer100g,
       defaultServingG: defaultServingG,
-      defaultServingLabel: draft.householdMeasureNote,
+      defaultServingLabel:
+          draft.householdMeasureNote ?? existingDuplicate?.defaultServingLabel,
+      aliases: existingDuplicate?.aliases,
       updatedAt: now,
+      syncedAt: existingDuplicate?.syncedAt,
     );
     await foodRepo.saveFood(candidate);
 
-    if (hasBarcode) {
-      final persisted = await foodRepo.findByBarcode(cleanBarcode);
+    if (resolvedBarcode != null) {
+      final persisted = await foodRepo.findByBarcode(resolvedBarcode);
       if (persisted != null) return persisted;
     }
     return candidate;
@@ -390,6 +456,7 @@ class DailyLogsNotifier extends AsyncNotifier<List<MealLogEntry>> {
       clearDeletedAt: true,
     );
     await ref.read(foodRepositoryProvider).saveFood(stampedRecipe);
+    ref.invalidate(customFoodLookupMapProvider);
 
     if (logPortionGrams != null &&
         logPortionGrams.isFinite &&
@@ -662,6 +729,7 @@ class SyncController extends Notifier<SyncStatusState> {
 
       // Reload UI providers if remote updates were merged locally
       if (report.pulledFiles > 0) {
+        ref.invalidate(customFoodLookupMapProvider);
         await ref.read(settingsProvider.notifier).reload();
         await ref.read(dailyLogsProvider.notifier).reload();
       }
@@ -731,6 +799,7 @@ class SyncController extends Notifier<SyncStatusState> {
             patOverride: patOverride,
           );
       if (!_disposed) {
+        ref.invalidate(customFoodLookupMapProvider);
         await ref.read(settingsProvider.notifier).reload();
         await ref.read(dailyLogsProvider.notifier).reload();
       }
@@ -763,6 +832,23 @@ class SyncController extends Notifier<SyncStatusState> {
 
 final syncControllerProvider =
     NotifierProvider<SyncController, SyncStatusState>(SyncController.new);
+
+// -----------------------------------------------------------------------------
+// O(1) Custom Food & Recipe Lookup Map (Home semantic icon resolution, no N+1)
+// -----------------------------------------------------------------------------
+
+final customFoodLookupMapProvider = FutureProvider<Map<String, FoodItem>>((
+  ref,
+) async {
+  try {
+    final foods = await ref
+        .watch(foodRepositoryProvider)
+        .getCustomFoods(includeDeleted: false);
+    return {for (final f in foods) f.id: f};
+  } catch (_) {
+    return const <String, FoodItem>{};
+  }
+});
 
 // -----------------------------------------------------------------------------
 // Recoverable Pending AI Input Provider (Preserves audio/photo/text on 503/offline)

@@ -251,6 +251,48 @@ class _DebugLogTile extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (entry.hasTextContext) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.violetFiber.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      '+texto',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.violetFiber,
+                      ),
+                    ),
+                  ),
+                ],
+                if (entry.hasAudioContext) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.amber.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      '+áudio',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.amber,
+                      ),
+                    ),
+                  ),
+                ],
                 if (entry.toolTraces.isNotEmpty) ...[
                   const SizedBox(width: 6),
                   Container(
@@ -288,6 +330,13 @@ class _DebugLogTile extends StatelessWidget {
           ),
         ),
         children: [
+          if (entry.cascadeTraces.isNotEmpty) ...[
+            _CodeBlock(
+              title: 'Rastro da Cascata Nutricional (${entry.cascadeTraces.length})',
+              content: entry.cascadeTraces.join('\n'),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (entry.toolTraces.isNotEmpty) ...[
             ...entry.toolTraces.asMap().entries.map((e) {
               final idx = e.key + 1;
