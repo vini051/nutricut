@@ -474,15 +474,17 @@ void main() {
       () async {
         final queriedTerms = <String>[];
         final offMockClient = MockClient((request) async {
-          final terms = request.url.queryParameters['search_terms'] ?? '';
+          final terms = request.url.queryParameters['q'] ??
+              request.url.queryParameters['search_terms'] ??
+              '';
           queriedTerms.add(terms);
-          // Full 4-token query returns 0 products; reduced 2-token subquery succeeds
+          // Full 4-token query returns 0 hits; reduced 2-token subquery succeeds
           if (terms.split(' ').length >= 3) {
-            return http.Response(jsonEncode({'products': []}), 200);
+            return http.Response(jsonEncode({'hits': []}), 200);
           }
           return http.Response(
             jsonEncode({
-              'products': [
+              'hits': [
                 {
                   'code': '7891112223334',
                   'product_name_pt': 'Biscoito Recheado MarcaZeta',

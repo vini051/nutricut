@@ -132,14 +132,14 @@ void main() {
 
       final offQueriedTerms = <String>[];
       final offClient = MockClient((request) async {
-        expect(request.url.host, 'br.openfoodfacts.org');
-        expect(request.url.path, '/cgi/search.pl');
-        final term = request.url.queryParameters['search_terms'] ?? '';
+        expect(request.url.host, 'search.openfoodfacts.org');
+        expect(request.url.path, '/search');
+        final term = request.url.queryParameters['q'] ?? '';
         offQueriedTerms.add(term);
         if (term.toLowerCase().contains('yopro')) {
           return http.Response(
             jsonEncode({
-              'products': [
+              'hits': [
                 {
                   'code': '7891025112345',
                   'product_name_pt': 'Bebida Láctea YoPRO Morango 15g',

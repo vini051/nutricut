@@ -641,13 +641,30 @@ class OpenFoodFactsService {
     return reduced;
   }
 
+  /// Sanitizes Lucene special syntax characters (`+ - && || ! ( ) { } [ ] ^ " ~ * ? : \ /`)
+  /// before sending `q` to Search-a-licious (`search.openfoodfacts.org/search`)
+  /// to prevent HTTP 400/422 syntax parse errors while preserving Portuguese letters.
+  static String sanitizeLuceneQuery(String raw) {
+    return raw
+        .replaceAll('&&', ' ')
+        .replaceAll('||', ' ')
+        .replaceAll(RegExp(r'[+\-!(){}\[\]^"~*?:\\/]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
   /// Detailed variant of [searchProductsBrazil] returning exact outcome status
   /// and rejection reason for deterministic cascade tracing.
   ///
-  /// Enforces a strict global timeout (`<= 3s`). When a multi-token (3+ tokens)
-  /// search returns empty or all candidates are rejected, executes at most ONE
-  /// reduced 2-token subquery (`main token + brand`) within the remaining
-  /// global timeout budget, still gated by [OffNutritionValidator].
+  /// Uses Search-a-licious (`https://search.openfoodfacts.org/search`) as the
+  /// primary Elasticsearch-backed full-text endpoint within a strict global
+  /// timeout (`<= 3s`).
+  /// - Runs at most ONE reduced 2-token subquery (`main token + brand`) ONLY
+  ///   when the primary Search-a-licious request returned HTTP `200` with zero
+  ///   valid hits (never on `503`/`429`/timeout/HTTP errors).
+  /// - Falls back defensively to legacy `br.openfoodfacts.org/cgi/search.pl`
+  ///   ONLY if Search-a-licious fails with schema error (`invalid_json`), `404`,
+  ///   or `5xx` unavailability while sufficient global timeout budget remains.
   Future<OffSearchResult> searchProductsBrazilDetailed(
     String query, {
     String? brand,
@@ -663,28 +680,80 @@ class OpenFoodFactsService {
       );
     }
 
+    final sanitizedQuery = sanitizeLuceneQuery(trimmed);
+    if (sanitizedQuery.isEmpty) {
+      return const OffSearchResult(
+        items: [],
+        status: 'empty',
+        rejectionReason: 'empty_query',
+      );
+    }
+
     final effectiveTimeout = timeout > defaultTextSearchTimeout
         ? defaultTextSearchTimeout
         : timeout;
     final stopwatch = Stopwatch()..start();
 
-    final primaryResult = await _executeSingleBrazilSearch(
-      trimmed,
+    final primaryResult = await _executeSearchALicious(
+      sanitizedQuery,
+      originalQuery: trimmed,
       brand: brand,
       pageSize: pageSize,
       timeout: effectiveTimeout,
     );
 
-    if (primaryResult.status == 'ok' ||
-        primaryResult.status == 'timeout' ||
-        primaryResult.status == 'http_error' ||
-        primaryResult.status == 'network_error') {
+    if (primaryResult.status == 'ok') {
       return primaryResult;
     }
 
-    // At most ONE reduced 2-token subquery when a 3+ token query missed or was rejected.
-    final reducedQuery = buildReducedSubquery(trimmed, brand: brand);
+    // Never retry or fall back on explicit rate limit (429), timeout, or offline network
+    if (primaryResult.status == 'timeout' ||
+        primaryResult.status == 'network_error' ||
+        primaryResult.rejectionReason == 'http_429') {
+      return primaryResult;
+    }
+
+    // Defensive fallback to legacy /cgi/search.pl ONLY on 404, schema error,
+    // or 5xx unavailability if sufficient budget remains within <= 3s.
+    final canTryLegacyFallback =
+        primaryResult.rejectionReason == 'invalid_json' ||
+        primaryResult.rejectionReason == 'http_404' ||
+        primaryResult.rejectionReason == 'http_500' ||
+        primaryResult.rejectionReason == 'http_502' ||
+        primaryResult.rejectionReason == 'http_503' ||
+        primaryResult.rejectionReason == 'http_504';
+    if (canTryLegacyFallback) {
+      final remainingForLegacy = effectiveTimeout - stopwatch.elapsed;
+      if (remainingForLegacy > const Duration(milliseconds: 500)) {
+        final legacyResult = await _executeLegacyBrazilSearch(
+          sanitizedQuery,
+          originalQuery: trimmed,
+          brand: brand,
+          pageSize: pageSize,
+          timeout: remainingForLegacy,
+        );
+        if (legacyResult.status == 'ok') {
+          return legacyResult;
+        }
+        return primaryResult;
+      }
+      return primaryResult;
+    }
+
+    // HTTP error (non-200): never trigger reduced subquery
+    if (primaryResult.status == 'http_error') {
+      return primaryResult;
+    }
+
+    // Primary Search-a-licious returned HTTP 200 with 0 valid hits (empty/rejected):
+    // execute at most ONE reduced 2-token subquery within remaining <= 3s budget.
+    final reducedQuery = buildReducedSubquery(sanitizedQuery, brand: brand);
     if (reducedQuery == null) {
+      return primaryResult;
+    }
+
+    final sanitizedReduced = sanitizeLuceneQuery(reducedQuery);
+    if (sanitizedReduced.isEmpty || sanitizedReduced == sanitizedQuery) {
       return primaryResult;
     }
 
@@ -693,8 +762,9 @@ class OpenFoodFactsService {
       return primaryResult;
     }
 
-    final subResult = await _executeSingleBrazilSearch(
-      reducedQuery,
+    final subResult = await _executeSearchALicious(
+      sanitizedReduced,
+      originalQuery: reducedQuery,
       brand: brand,
       pageSize: pageSize,
       timeout: remaining,
@@ -706,8 +776,39 @@ class OpenFoodFactsService {
     return primaryResult.status == 'rejected' ? primaryResult : subResult;
   }
 
-  Future<OffSearchResult> _executeSingleBrazilSearch(
-    String trimmed, {
+  Future<OffSearchResult> _executeSearchALicious(
+    String sanitizedQuery, {
+    required String originalQuery,
+    String? brand,
+    required int pageSize,
+    required Duration timeout,
+  }) async {
+    final fetchPageSize = math.max(pageSize * 2, 6);
+
+    final uri = Uri.https(
+      AppConstants.openFoodFactsSearchHost,
+      '/search',
+      {
+        'q': sanitizedQuery,
+        'page_size': '$fetchPageSize',
+        'fields':
+            'code,product_name,product_name_pt,brands,categories_tags,countries_tags,serving_quantity,serving_size,nutriments',
+      },
+    );
+
+    return _fetchAndParseSearchResponse(
+      uri: uri,
+      queryForCategoryCheck: originalQuery,
+      brand: brand,
+      pageSize: pageSize,
+      timeout: timeout,
+      preferHitsKey: true,
+    );
+  }
+
+  Future<OffSearchResult> _executeLegacyBrazilSearch(
+    String sanitizedQuery, {
+    required String originalQuery,
     String? brand,
     required int pageSize,
     required Duration timeout,
@@ -718,16 +819,34 @@ class OpenFoodFactsService {
       AppConstants.openFoodFactsBrHost,
       '/cgi/search.pl',
       {
-        'search_terms': trimmed,
+        'search_terms': sanitizedQuery,
         'search_simple': '1',
         'action': 'process',
         'json': '1',
         'page_size': '$fetchPageSize',
         'fields':
-            'code,product_name,product_name_pt,brands,categories_tags,serving_quantity,serving_size,nutriments',
+            'code,product_name,product_name_pt,brands,categories_tags,countries_tags,serving_quantity,serving_size,nutriments',
       },
     );
 
+    return _fetchAndParseSearchResponse(
+      uri: uri,
+      queryForCategoryCheck: originalQuery,
+      brand: brand,
+      pageSize: pageSize,
+      timeout: timeout,
+      preferHitsKey: false,
+    );
+  }
+
+  Future<OffSearchResult> _fetchAndParseSearchResponse({
+    required Uri uri,
+    required String queryForCategoryCheck,
+    String? brand,
+    required int pageSize,
+    required Duration timeout,
+    required bool preferHitsKey,
+  }) async {
     try {
       final response = await _client
           .get(
@@ -755,7 +874,23 @@ class OpenFoodFactsService {
           rejectionReason: 'invalid_json',
         );
       }
-      final rawProducts = decoded['products'] as List<dynamic>? ?? const [];
+
+      final dynamic primaryList =
+          preferHitsKey ? decoded['hits'] : decoded['products'];
+      final dynamic fallbackList =
+          preferHitsKey ? decoded['products'] : decoded['hits'];
+      final rawProducts = primaryList is List
+          ? primaryList
+          : (fallbackList is List ? fallbackList : null);
+
+      if (rawProducts == null) {
+        return const OffSearchResult(
+          items: [],
+          status: 'empty',
+          rejectionReason: 'invalid_json',
+        );
+      }
+
       if (rawProducts.isEmpty) {
         return const OffSearchResult(
           items: [],
@@ -764,7 +899,8 @@ class OpenFoodFactsService {
         );
       }
 
-      final results = <FoodItem>[];
+      final brazilCandidates = <FoodItem>[];
+      final globalCandidates = <FoodItem>[];
       String? firstRejectionReason;
       for (final raw in rawProducts) {
         if (raw is! Map<String, dynamic>) continue;
@@ -780,7 +916,7 @@ class OpenFoodFactsService {
             ? rawTags.whereType<String>().toList()
             : const <String>[];
         if (!OffNutritionValidator.matchesQueryCategory(
-          query: trimmed,
+          query: queryForCategoryCheck,
           productName: item.name,
           brands: item.brand,
           queryBrand: brand,
@@ -790,9 +926,28 @@ class OpenFoodFactsService {
           continue;
         }
 
-        results.add(item);
-        if (results.length >= pageSize) break;
+        final rawCountries = raw['countries_tags'];
+        final isBrazil = rawCountries is List &&
+            rawCountries.whereType<String>().any((c) {
+              final lc = c.toLowerCase();
+              return lc == 'en:brazil' ||
+                  lc == 'pt:brasil' ||
+                  lc.endsWith(':brazil') ||
+                  lc.endsWith(':brasil');
+            });
+        if (isBrazil) {
+          brazilCandidates.add(item);
+        } else {
+          globalCandidates.add(item);
+        }
       }
+
+      // Prioritize Brazil-tagged products locally without discarding global
+      // multinational products sold in Brazil.
+      final results = <FoodItem>[
+        ...brazilCandidates,
+        ...globalCandidates,
+      ].take(pageSize).toList();
 
       if (results.isEmpty) {
         return OffSearchResult(
@@ -833,10 +988,16 @@ class OpenFoodFactsService {
         ? rawNutriments
         : const <String, dynamic>{};
 
-    final barcode =
-        ((product['code'] as String?) ?? fallbackBarcode ?? '').trim();
-    final ptName = (product['product_name_pt'] as String?)?.trim();
-    final genericName = (product['product_name'] as String?)?.trim();
+    final rawCode = product['code'];
+    final barcode = (rawCode != null && rawCode.toString().trim().isNotEmpty)
+        ? rawCode.toString().trim()
+        : (fallbackBarcode ?? '').trim();
+    final ptName = product['product_name_pt'] is String
+        ? (product['product_name_pt'] as String).trim()
+        : null;
+    final genericName = product['product_name'] is String
+        ? (product['product_name'] as String).trim()
+        : null;
     final name = (ptName != null && ptName.isNotEmpty)
         ? ptName
         : ((genericName != null && genericName.isNotEmpty)
@@ -855,12 +1016,27 @@ class OpenFoodFactsService {
       );
     }
 
-    final brands = (product['brands'] as String?)?.trim();
+    final rawBrands = product['brands'];
+    String? brands;
+    if (rawBrands is String) {
+      final t = rawBrands.trim();
+      if (t.isNotEmpty) brands = t;
+    } else if (rawBrands is List) {
+      final joined = rawBrands
+          .map((e) => e?.toString().trim() ?? '')
+          .where((e) => e.isNotEmpty)
+          .join(', ');
+      if (joined.isNotEmpty) brands = joined;
+    }
+
+    final rawServingSize = product['serving_size'];
+    final servingLabel = rawServingSize is String && rawServingSize.trim().isNotEmpty
+        ? rawServingSize.trim()
+        : null;
     final servingQty = _parseServingQuantity(
       product['serving_quantity'],
-      product['serving_size'] as String?,
+      servingLabel,
     );
-    final servingLabel = (product['serving_size'] as String?)?.trim();
 
     return (
       item: FoodItem(
